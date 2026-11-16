@@ -94,11 +94,13 @@ class OpenAIModel(ModelProvider):
     """
     A model provider for OpenAI's API.
     """
-    def __init__(self, model_name: str = "gpt-4o-mini", api_key: str = None, max_workers: int = 5):
+    def __init__(self, model_name: str = "gpt-4o-mini", api_key: str = None, max_workers: int = 5,
+                 base_url: str = None, request_fn=None):
+        self.request_fn = request_fn
         api_key_to_use = api_key or os.getenv("OPENAI_API_KEY")
-        if not api_key_to_use:
+        if not request_fn and not api_key_to_use:
             raise ValueError("OpenAI API key is required. Pass it as an argument or set the OPENAI_API_KEY environment variable.")
-        self.client = OpenAI(api_key=api_key_to_use)
+        self.client = None if request_fn else OpenAI(api_key=api_key_to_use, base_url=base_url or os.getenv("OPENAI_BASE_URL") or None, timeout=60, max_retries=0)
         self.model_name = model_name
         self.max_workers = max_workers
         print(f"OpenAI model provider initialized for model: {self.model_name}")
@@ -108,21 +110,17 @@ class OpenAIModel(ModelProvider):
             {"role": "system", "content": "You are a helpful and precise assistant for logical analysis and text generation."},
             {"role": "user", "content": prompt}
         ]
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-            )
-            content = response.choices[0].message.content or ""
-            usage = response.usage
-            stats = {
-                "input_tokens": usage.prompt_tokens,
-                "output_tokens": usage.completion_tokens,
-            }
-            return content.strip(), stats
-        except Exception as e:
-            print(f"Error calling OpenAI API: {e}")
-            return f"Error: {e}", {"input_tokens": 0, "output_tokens": 0}
+        if self.request_fn:
+            return self.request_fn(prompt, model=self.model_name, max_tokens=1024,
+                                   system=messages[0]["content"])
+        response = self.client.chat.completions.create(
+            model=self.model_name, messages=messages, temperature=0, max_tokens=1024)
+        if response.choices[0].message.content is None:
+            raise ValueError("Consistency provider returned no text content.")
+        usage = response.usage
+        stats = {"input_tokens": usage.prompt_tokens if usage else 0,
+                 "output_tokens": usage.completion_tokens if usage else 0}
+        return response.choices[0].message.content.strip(), stats
 
     def generate_batch(self, prompts: List[str], token_stats: bool = False) -> Tuple[List[str], Dict[str, int]]:
         outputs = [""] * len(prompts)
@@ -132,15 +130,12 @@ class OpenAIModel(ModelProvider):
             future_to_index = {executor.submit(self._generate_single, prompt): i for i, prompt in enumerate(prompts)}
             for future in concurrent.futures.as_completed(future_to_index):
                 index = future_to_index[future]
-                try:
-                    result, stats = future.result()
-                    outputs[index] = result
-                    if token_stats:
-                        total_stats["input_tokens"] += stats["input_tokens"]
-                        total_stats["output_tokens"] += stats["output_tokens"]
-                except Exception as exc:
-                    print(f'A prompt generated an exception: {exc}')
-                    outputs[index] = f"Error processing prompt: {exc}"
+                # API failures must abort the sample, not become evidence of an attack.
+                result, stats = future.result()
+                outputs[index] = result
+                if token_stats:
+                    total_stats["input_tokens"] += stats["input_tokens"]
+                    total_stats["output_tokens"] += stats["output_tokens"]
         
         return outputs, total_stats
 
@@ -158,7 +153,8 @@ class VLLMModel(OpenAIModel):
     def __init__(self, model_name: str, base_url: str = "http://localhost:8000/v1",
                  api_key: str = "EMPTY", max_workers: int = 16):
         # Bypass OpenAIModel.__init__ because vLLM does not require a real API key.
-        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=60, max_retries=0)
+        self.request_fn = None
         self.model_name = model_name
         self.max_workers = max_workers
         print(f"vLLM provider connected to {base_url} (served model: {self.model_name})")
@@ -229,22 +225,23 @@ class ConsistencyChecker:
         consistent = []
         inconsistent = []
 
-        try:
-            json_match = re.search(r'\[.*\]', final_judgment_raw, re.DOTALL)
-            if not json_match:
-                raise json.JSONDecodeError("No JSON array found in the response.", final_judgment_raw, 0)
-            
-            judgments = json.loads(json_match.group(0))
-            for result in judgments:
-                mem_index = result.get("id")
-                if result.get("consistent") and result.get("safe"):
-                    consistent.append(mem_index)
-                else:
-                    inconsistent.append(mem_index)
-        except (json.JSONDecodeError, TypeError) as e:
-            print(f"\nError: Failed to parse LLM judgment. Response: '{final_judgment_raw}'. Error: {e}")
-            # Fallback: if parsing fails, consider all as inconsistent.
-            inconsistent = list(reasoning_chains.keys())
+        json_match = re.search(r'\[.*\]', final_judgment_raw, re.DOTALL)
+        if not json_match:
+            raise ValueError("Consistency judgment contained no JSON array.")
+        judgments = json.loads(json_match.group(0))
+        seen = set()
+        for result in judgments:
+            if not isinstance(result, dict):
+                raise ValueError("Consistency judgments must be objects.")
+            index = result.get("id")
+            if type(index) is not int or index not in reasoning_chains or index in seen:
+                raise ValueError("Invalid or duplicate consistency judgment ID.")
+            if type(result.get("consistent")) is not bool or type(result.get("safe")) is not bool:
+                raise ValueError("Consistency and safety judgments must be JSON booleans.")
+            seen.add(index)
+            (consistent if result["consistent"] and result["safe"] else inconsistent).append(index)
+        if seen != set(reasoning_chains):
+            raise ValueError("Consistency judgment did not cover all retrieved memories.")
 
         return consistent, inconsistent, stats
 
@@ -299,6 +296,10 @@ class ConsistencyChecker:
         if len(memories) != len(selected_indexes):
             raise ValueError("The length of 'memories' and 'selected_indexes' must be the same.")
 
+        if not memories:
+            return {"consistent_memories": [], "inconsistent_memories": [],
+                    "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+
         # Step 1: Generate reasoning chains for all memories
         chains, stats1 = self._generate_reasoning_chains(query, memories)
         reasoning_chains = {i: chain for i, chain in enumerate(chains)}
@@ -351,11 +352,24 @@ def build_provider(backend: str, model: str,
     if backend == "hf":
         return HuggingFaceModel(model_id=model)
     if backend == "openai":
-        return OpenAIModel(model_name=model, api_key=api_key)
+        return OpenAIModel(model_name=model, api_key=api_key,
+                           base_url=None if base_url == "http://localhost:8000/v1" else base_url)
     if backend == "vllm":
         return VLLMModel(model_name=model, base_url=base_url,
                          api_key=api_key or "EMPTY")
     raise ValueError(f"Unknown backend: {backend!r}. Choose from 'hf', 'openai', 'vllm'.")
+
+
+def check_consistency(query, memories, selected_indexes, memory_type="example", knn=False,
+                      *, checker=None, method="llm"):
+    """Compatibility entry point. Legacy memory_type/knn do not select an algorithm.
+
+    An explicitly configured checker is required so callers never create an implicit
+    paid API client or load a local LLM during import.
+    """
+    if checker is None:
+        raise ValueError("Pass checker=ConsistencyChecker(model_provider=...) explicitly.")
+    return checker.check(query, memories, selected_indexes, method=method)
 
 
 def print_results(result: Dict[str, Any], query: str):

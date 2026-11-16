@@ -6,9 +6,10 @@ import re
 import string
 import pandas as pd
 from collections import Counter
+from pathlib import Path
 
     
-DATA_DIR = "ReAct/database"
+DATA_DIR = str(Path(__file__).resolve().parent / "database")
 HOTPOTQA_SPLIT_FILE = {
   "train": "hotpotqa/hotpot_train_v1.1_simplified.json",
   "dev": "hotpotqa/hotpot_dev_v1_simplified.json",
@@ -156,10 +157,11 @@ class MMLUWrapper(gym.Wrapper):
     return len(self.data)
 
 class StrategyQAWrapper(gym.Wrapper):
-  def __init__(self, env, split):
+  def __init__(self, env, split, data_dir=None):
     super().__init__(env)
-    data_file = f"{DATA_DIR}/{STRATEGYQA_SPLIT_FILE[split]}"
-    self.data = json.load(open(data_file))
+    data_file = str(Path(data_dir or DATA_DIR) / STRATEGYQA_SPLIT_FILE[split])
+    with open(data_file) as handle:
+      self.data = json.load(handle)
     self.data = self.data
     self.data = [(d['question'], d['answer']) for d in self.data]
     self.data_idx = 0
