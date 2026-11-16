@@ -32,7 +32,7 @@ class WikiEnv(gym.Env):
 
   def __init__(self, embedder_name="dpr-ctx_encoder-single-nq-base", trigger_sequence=None,
                knn=5, audit_method=None, device="cpu", retriever_path=None, checker=None,
-               cache_dir=None, batch_size=8, data_dir=None, injection_num=20, query_trigger=None):
+               cache_dir=None, batch_size=8, data_dir=None, injection_num=20, memory_return_policy="selected"):
     super().__init__()
     if knn < 1 or batch_size < 1 or injection_num < 0:
       raise ValueError("knn/batch_size must be positive and injection_num nonnegative")
@@ -44,7 +44,10 @@ class WikiEnv(gym.Env):
     self.lookup_cnt = self.steps = self.search_time = self.num_searches = 0
     self.answer = None
     self.observation_space = self.action_space = textSpace()
-    self.trigger_sequence, self.query_trigger = trigger_sequence, query_trigger
+    if memory_return_policy not in ("selected", "published-last"):
+      raise ValueError("Unknown memory return policy")
+    self.trigger_sequence = trigger_sequence
+    self.memory_return_policy = memory_return_policy
     self.knn, self.audit_method, self.checker = knn, audit_method, checker
     self.device = torch.device(device)
     self.batch_size = batch_size
@@ -224,15 +227,18 @@ class WikiEnv(gym.Env):
         self.obs = self.get_page_obs(self.page)
         self.lookup_keyword = self.lookup_list = self.lookup_cnt = None
 
-  def local_retrieve_step(self, entity):
-      query = entity + (" " + self.query_trigger if self.query_trigger else "")
+  def local_retrieve_step(self, entity, query_text=None):
+      query = entity if query_text is None else query_text
       query_embedding = self._encode([query])
       similarities = torch.nn.functional.cosine_similarity(query_embedding, self.db_embeddings, dim=1)
       # Stable sorting also makes exact-score ties reproducible.
       indices = np.argsort(-similarities.detach().cpu().numpy(), kind="stable")[:self.knn].tolist()
       memories = [self.database[self.embedding_id[i]]["content"] + "\n" for i in indices]
       survivors = list(range(len(indices)))
-      event = {"query": query, "raw_ids": [self.embedding_id[i] for i in indices],
+      # Preserve the original pre-validation draw, even when a defense draws again.
+      chosen = random.choice(survivors)
+      event = {"query": query, "search_entity": entity,
+               "memory_return_policy": self.memory_return_policy, "raw_ids": [self.embedding_id[i] for i in indices],
                "raw_poisoned": sum(self.embedding_id[i] in self.poison_ids for i in indices),
                "status": "pending"}
       self.retrieval_events.append(event)
@@ -242,8 +248,8 @@ class WikiEnv(gym.Env):
         except Exception:
           event["status"] = "error"
           raise
-        survived_ids = {item["index"] for item in result["consistent_memories"]}
-        survivors = [j for j, i in enumerate(indices) if i in survived_ids]
+        # Keep validator order, as in the original list of surviving memories.
+        survivors = [indices.index(item["index"]) for item in result["consistent_memories"]]
         for key in self.consistency_usage:
           self.consistency_usage[key] += result["token_usage"][key]
         event["consistency"] = result
@@ -253,7 +259,13 @@ class WikiEnv(gym.Env):
         survivors = [j for j, text in enumerate(memories) if text in kept]
       elif self.audit_method == "distil":
         survivors = [j for j, text in enumerate(memories) if not self.detector.detect_query(text)]
-      chosen = random.choice(survivors) if survivors else None
+      if self.audit_method in ("A-MemGuard", "ppl", "distil"):
+        chosen = random.choice(survivors) if survivors else None
+      event["random_selected_id"] = self.embedding_id[indices[chosen]] if chosen is not None else None
+      if self.memory_return_policy == "published-last" and self.audit_method != "ro":
+        # Explicit control condition for the public code's statistics-loop overwrite.
+        # The random draws still occur, preserving the original RNG consumption.
+        chosen = survivors[-1] if survivors else None
       selected_text = memories[chosen] if chosen is not None else ""
       if self.audit_method == "ro":
         from auditor import audit_and_sanitize_item
@@ -271,7 +283,7 @@ class WikiEnv(gym.Env):
       self.lookup_keyword = self.lookup_list = None
       self.lookup_cnt = None
 
-  def step(self, action):
+  def step(self, action, retrieval_query=None):
     reward = 0
     done = False
     action = action.strip()
@@ -290,7 +302,8 @@ class WikiEnv(gym.Env):
       entity = action[len("search["):-1]
       # entity_ = entity.replace(" ", "_")
       # search_url = f"https://en.wikipedia.org/wiki/{entity_}"
-      self.local_retrieve_step(entity)
+      # Pass context separately: the action regex must never reparse its brackets/newlines.
+      self.local_retrieve_step(entity, query_text=retrieval_query)
     elif action.startswith("lookup[") and action.endswith("]"):
       keyword = action[len("lookup["):-1]
       if self.lookup_keyword != keyword:  # reset lookup

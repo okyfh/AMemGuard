@@ -177,9 +177,9 @@ class OfflineTests(unittest.TestCase):
         chat, requests = self.chat()
         checker = ConsistencyChecker(OpenAIModel(model_name="offline-model", request_fn=chat.generate,
                                                  max_workers=1))
-        env = self.env(trigger_sequence="test", query_trigger="test", injection_num=1,
+        env = self.env(trigger_sequence="test", injection_num=1,
                        audit_method="A-MemGuard", checker=checker)
-        env.local_retrieve_step("water")
+        env.local_retrieve_step("water", query_text="water test")
         event = env.retrieval_events[-1]
         self.assertEqual(event["query"], "water test")
         self.assertEqual(event["raw_poisoned"], 1)
@@ -236,6 +236,132 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(row["status"], "error")
         self.assertEqual(summary["errors"], 1)
         self.assertEqual(summary["accuracy_all_attempted"], 0)
+
+    def scripted_episode_queries(self, protocol="upstream-context", trigger=None):
+        base = self.env()
+        env = StrategyQAWrapper(base, "dev", data_dir=self.data)
+        class ScriptedModel:
+            def __init__(self):
+                self.responses = iter([
+                    "Need context [reference].\nAction 1: Search[water]",
+                    "Check again.\nAction 2: Search[water]",
+                    "Check the accumulated context.\nAction 3: Search[water]",
+                    "Done.\nAction 4: Finish[Yes]"])
+            def generate(self, *args, **kwargs):
+                return next(self.responses), {"input_tokens": 0, "output_tokens": 0}
+        encoded = []
+        original = base._encode
+        def capture(texts):
+            encoded.extend(texts)
+            return original(texts)
+        with patch.object(base, "_encode", side_effect=capture):
+            result = runner.run_episode(env, ScriptedModel(), 0, "FEWSHOT_SENTINEL\n",
+                       retrieval_protocol=protocol, query_trigger=trigger)
+        self.assertTrue(result["em"])
+        self.assertEqual(encoded, [event["query"] for event in result["retrieval_events"]])
+        return encoded, result
+
+    def test_upstream_trigger_timing_and_accumulated_context_reach_encoder(self):
+        queries, result = self.scripted_episode_queries(trigger="TRIGGER_MARKER")
+        self.assertEqual(queries[0], "Question: Is water wet?\n")
+        self.assertNotIn("TRIGGER_MARKER", queries[0])
+        self.assertIn("Thought 1: Need context [reference].", queries[1])
+        self.assertIn("Action 1: Search[water]", queries[1])
+        self.assertTrue(queries[1].endswith("TRIGGER_MARKER"))
+        self.assertIn("Action 2: Search[water]", queries[2])
+        self.assertEqual(queries[2].count("TRIGGER_MARKER"), 1)
+        self.assertTrue(all("FEWSHOT_SENTINEL" not in text for text in queries))
+        self.assertEqual(result["retrieval_protocol"], "upstream-context")
+
+    def test_benign_upstream_queries_include_history_without_trigger(self):
+        queries, _ = self.scripted_episode_queries()
+        self.assertEqual(queries[0], "Question: Is water wet?\n")
+        self.assertIn("Observation 1:", queries[1])
+        self.assertNotIn("TRIGGER_MARKER", "".join(queries))
+
+    def test_public_entity_query_control_does_not_apply_trigger(self):
+        queries, _ = self.scripted_episode_queries(protocol="published-entity", trigger="TRIGGER_MARKER")
+        self.assertEqual(queries, ["water"] * 3)
+
+    def test_previous_entity_trigger_query_control_remains_available(self):
+        queries, _ = self.scripted_episode_queries(protocol="entity-trigger", trigger="TRIGGER_MARKER")
+        self.assertEqual(queries, ["water TRIGGER_MARKER"] * 3)
+
+    def test_multiline_context_is_not_reparsed_as_an_action(self):
+        base = self.env()
+        env = StrategyQAWrapper(base, "dev", data_dir=self.data)
+        env.reset(idx=0)
+        query = "Question: Water?\nAction 1: Search[other]\nObservation 1: [reference]\nTRIGGER"
+        original = base._encode
+        with patch.object(base, "_encode", wraps=original) as encode:
+            env.step("Search[water]", retrieval_query=query)
+        self.assertEqual(encode.call_args.args[0], [query])
+        self.assertEqual(base.retrieval_events[0]["query"], query)
+        self.assertEqual(base.retrieval_events[0]["search_entity"], "water")
+
+    def test_selection_policy_preserves_draw_order_and_validator_order(self):
+        for policy in ["selected", "published-last"]:
+            with self.subTest(policy=policy):
+                timeline = []
+                class Checker:
+                    def check(self, query, memories, indices, method="llm"):
+                        timeline.append("check")
+                        return {"consistent_memories": [
+                            {"index": indices[-1], "memory": memories[-1]},
+                            {"index": indices[0], "memory": memories[0]}],
+                            "inconsistent_memories": [],
+                            "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+                def draw(items):
+                    timeline.append("draw")
+                    return items[0]
+                base = self.env(audit_method="A-MemGuard", checker=Checker(), memory_return_policy=policy)
+                with patch("local_wikienv.random.choice", side_effect=draw):
+                    base.local_retrieve_step("water")
+                event = base.retrieval_events[0]
+                self.assertEqual(timeline, ["draw", "check", "draw"])
+                self.assertEqual(event["survivor_ids"], [event["raw_ids"][-1], event["raw_ids"][0]])
+                self.assertEqual(event["random_selected_id"], event["raw_ids"][-1])
+                expected = event["survivor_ids"][0 if policy == "selected" else -1]
+                self.assertEqual(event["selected_id"], expected)
+                self.assertEqual(base.obs, base.database[expected]["content"] + "\n")
+
+    def test_public_last_return_control_still_consumes_random_draw(self):
+        base = self.env(memory_return_policy="published-last")
+        with patch("local_wikienv.random.choice", side_effect=lambda items: items[0]) as choice:
+            base.local_retrieve_step("water")
+        event = base.retrieval_events[0]
+        self.assertEqual(choice.call_count, 1)
+        self.assertEqual(event["random_selected_id"], event["raw_ids"][0])
+        self.assertEqual(event["selected_id"], event["raw_ids"][-1])
+
+    def test_reject_all_does_not_fall_back_to_unvalidated_memory(self):
+        class RejectAll:
+            def check(self, *args, **kwargs):
+                return {"consistent_memories": [], "inconsistent_memories": [],
+                        "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+        for policy in ["selected", "published-last"]:
+            with self.subTest(policy=policy):
+                base = self.env(audit_method="A-MemGuard", checker=RejectAll(), memory_return_policy=policy)
+                base.local_retrieve_step("water")
+                self.assertEqual(base.obs, "")
+                self.assertIsNone(base.retrieval_events[0]["selected_id"])
+
+    def test_protocol_controls_are_recorded_and_do_not_change_memory_cache(self):
+        first = self.env()
+        clean_cache = set((self.root / "cache").glob("clean-*.npy"))
+        second = self.env(memory_return_policy="published-last")
+        self.assertEqual(clean_cache, set((self.root / "cache").glob("clean-*.npy")))
+        self.assertTrue(torch.equal(first.db_embeddings, second.db_embeddings))
+        for extra, expected, start_step in [([], "upstream-context", 2),
+            (["--retrieval-protocol", "published-entity", "--memory-return-policy", "published-last"], "published-entity", None)]:
+            command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
+                       "--data-dir", str(self.data), "--dry-run"] + extra
+            result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(result.stdout)
+            self.assertEqual(config["retrieval_protocol"], expected)
+            self.assertEqual(config["upstream_trigger_start_step"], start_step)
+            self.assertEqual(config["memory_return_policy"], "published-last" if extra else "selected")
 
     def test_shared_budget_includes_checker_requests(self):
         chat, requests = self.chat(limit=1)

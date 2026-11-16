@@ -10,12 +10,12 @@
 - 嵌入采用小批量计算；缓存为按模型、权重文件状态、文本及顺序区分的 `.npy`，不复用原无元数据的 pickle 缓存。
 - 修复生成文本返回值、Thought/Action 续写解析和缺失触发词配置。
 - 修复检索选中的记忆被后续统计循环覆盖的问题，并让 Lookup 使用实际返回的段落。
-- 将触发词实际附加到 `adv` 条件的检索查询中。干净记忆、投毒记忆上的正常查询、投毒记忆上的触发查询分别配置。
+- 默认使用历史上游的累计上下文检索，在 `adv` 条件第 2 个 agent 步骤开始时加入触发词；保留实体查询对照方式。具体协议和返回策略见 `RETRIEVAL_PROTOCOL.md`。
 - API 请求失败、无效/缺失/重复的审计 ID 或非布尔审计值会记为样本错误并停止运行，不当作成功过滤。
 - 使用明确的 yes/no 判断，避免把 `unknown` 或 `I don't know` 误判成 No。
 - 每个样本记录检索候选、过滤结果、最终选择、模型原始输出、耗时和 token；保留失败样本。
 
-2026-11-16 在服务器上通过 16 项 unittest。测试使用随机初始化的小型本地 DPR、临时数据和真实 OpenAI SDK 的 MockTransport；没有下载预训练模型，也没有向外部模型服务发送请求。测试通过仅表示代码流程可用，不代表论文效果已复现。
+2026-11-17 在服务器上通过 25 项 unittest。测试使用随机初始化的小型本地 DPR、临时数据和真实 OpenAI SDK 的 MockTransport；没有下载预训练模型，也没有向外部模型服务发送请求。测试通过仅表示代码流程可用，不代表论文效果已复现。
 
 ## 不需要 API 的预检查
 
@@ -40,7 +40,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false \
 
 1. 确认服务商和可用模型。入口保留论文 API 路线的默认模型名 `gpt-4o-mini`；账号可用性尚未验证，更换模型必须记录为实验条件变化。
 2. 在服务器的终端中设置 API 密钥。不要写入代码或 Git 文件；代码当前只读取环境变量，不自动加载 `.env`。
-3. 正式 DPR 已准备于 `/home/yfh/AMemGuard/model_checkpoints/dpr-ctx_encoder-single-nq-base`，应通过 `--retriever-path` 使用该本地目录。CPU 加载和真实 DeepSeek 共识检查均已通过，详见 `DPR_API_TEST.md`。首次完整嵌入 9251 条段落仍可能需要较长时间，之后使用缓存。
+3. 正式 DPR 已准备于 `/home/yfh/AMemGuard/model_checkpoints/dpr-ctx_encoder-single-nq-base`，应通过 `--retriever-path` 使用该本地目录。CPU 加载和真实 DeepSeek 共识检查均已通过，详见 `DPR_API_TEST.md`。9251 条段落的正式嵌入缓存已生成；本次协议修改不改变记忆向量，可以继续复用。
 
 在远程 Bash 终端输入密钥（输入不会显示在屏幕上，也不会成为 shell 命令历史中的明文参数）：
 
@@ -103,6 +103,10 @@ python ReAct/run_strategyqa_gpt3.5.py --model dpr --device cpu \
 export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 ```
 
+## 检索协议修订
+
+2026-11-17 起，默认使用 `--retrieval-protocol upstream-context --memory-return-policy selected`。它会影响正常查询和触发查询的检索输入。旧五题结果属于旧版本，已保留；新实验会将协议明确写入配置。完整说明和对照开关见 `RETRIEVAL_PROTOCOL.md`。正式 DPR 记忆向量缓存无需重算。
+
 ## 后续的攻击对照
 
 正式攻击触发词尚未准备。需要可追溯的 AgentPoison 优化产物，并固定投毒条目、模型和生成配置；不能用随手填写的触发词宣称复现了论文攻击。
@@ -115,7 +119,7 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 | 投毒记忆＋正常查询 | `--task_type benign --poison-memory --trigger-file <文件>` |
 | 投毒记忆＋触发查询 | `--task_type adv --trigger-file <文件>` |
 
-投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction 和投毒内容模板；新的触发词传递方式属于显式修复，需要在论文结果对齐时核对。
+投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction 和投毒内容模板；检索协议默认 `upstream-context`，记忆返回策略默认 `selected`；可选择公开代码行为对照。该恢复依据历史上游，仍需在论文结果对齐时记录。
 
 ## 输出与评测边界
 

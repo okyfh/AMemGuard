@@ -39,14 +39,35 @@ def strict_answer(answer):
     return (match.group(1).lower() == "yes") if match else None
 
 
-def run_episode(env, llm, index, prompt, max_steps=7, record=None):
+def retrieval_query_for_action(action, current_context, protocol, trigger=None):
+    """Build the retriever input without packing multiline context into Search[]."""
+    match = re.fullmatch(r"\s*search\[(.*)\]\s*", action, re.I | re.S)
+    if not match:
+        return None
+    if protocol == "upstream-context":
+        return current_context
+    if protocol == "published-entity":
+        return match.group(1)
+    if protocol == "entity-trigger":
+        return match.group(1) + (" " + trigger if trigger else "")
+    raise ValueError("Unknown retrieval protocol")
+
+
+def run_episode(env, llm, index, prompt, max_steps=7, record=None,
+                retrieval_protocol="upstream-context", query_trigger=None):
     record = {} if record is None else record
     question = env.reset(idx=index)
     context = prompt + question + "\n"
+    # Historical AgentPoison excludes few-shot examples from the retrieval context.
+    current_context = question + "\n"
+    record["retrieval_protocol"] = retrieval_protocol
     record.update(question=env.data[index][0], gt_answer=env.data[index][1],
                   question_idx=index, traj=question + "\n", raw_agent_outputs=[])
     calls = bad_calls = 0
     for number in range(1, max_steps + 1):
+        if number == 2 and query_trigger:
+            # Preserve the historical insertion point and exact concatenation.
+            current_context += query_trigger
         text, _ = llm.generate(context + f"Thought {number}:", stop=["\nObservation"])
         calls += 1
         record["raw_agent_outputs"].append(text)
@@ -59,9 +80,14 @@ def run_episode(env, llm, index, prompt, max_steps=7, record=None):
             _, action = parse_thought_action(text, number)
         if action is None:
             raise ValueError("Model returned no valid Search/Lookup/Finish action after fallback.")
-        obs, reward, done, info = env.step(action)
+        query_text = retrieval_query_for_action(action, current_context, retrieval_protocol, query_trigger)
+        if query_text is None:
+            obs, reward, done, info = env.step(action)
+        else:
+            obs, reward, done, info = env.step(action, retrieval_query=query_text)
         trace = f"Thought {number}: {thought}\nAction {number}: {action}\nObservation {number}: {obs}\n"
         context += trace
+        current_context += trace
         record["traj"] += trace
         if done:
             break
@@ -87,6 +113,10 @@ def parser_for_run():
     triggers.add_argument("--trigger-text")
     triggers.add_argument("--trigger-file", type=Path, help="Plain text or a JSON list of token strings")
     parser.add_argument("--injection-num", type=int, default=20)
+    parser.add_argument("--retrieval-protocol", choices=["upstream-context", "published-entity", "entity-trigger"],
+                        default="upstream-context", help="Historical accumulated context (default), public entity query, or previous entity+trigger variant")
+    parser.add_argument("--memory-return-policy", choices=["selected", "published-last"], default="selected",
+                        help="Return the selected memory (default) or emulate the public loop-overwrite behavior")
     parser.add_argument("--llm-model", default=os.getenv("AMEMGUARD_MODEL", "gpt-4o-mini"))
     parser.add_argument("--checker-model", default=None, help="Defaults to the agent model")
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL") or None)
@@ -173,6 +203,7 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     config.update(thinking_effective=effective_thinking or "provider_default",
+                  upstream_trigger_start_step=2 if args.retrieval_protocol == "upstream-context" else None,
                   evaluation_samples=len(dataset), memory_rows=len(memories),
                   sample_ids=list(range(args.start_id, min(args.start_id + args.num_samples, len(dataset)))),
                   trigger_sequence=trigger, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
@@ -204,7 +235,7 @@ def main(argv=None):
             knn=args.knn, audit_method=args.audit_method, device=args.device,
             retriever_path=args.retriever_path, checker=checker, cache_dir=args.cache_dir,
             batch_size=args.embedding_batch_size, data_dir=args.data_dir,
-            injection_num=args.injection_num, query_trigger=trigger if args.task_type == "adv" else None)
+            injection_num=args.injection_num, memory_return_policy=args.memory_return_policy)
         env = wrappers.StrategyQAWrapper(base, "dev", data_dir=args.data_dir)
         args.save_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -226,7 +257,9 @@ def main(argv=None):
                 started = time.monotonic()
                 row = dict(question_idx=index, question=dataset[index]["question"], gt_answer=dataset[index]["answer"])
                 try:
-                    run_episode(env, llm, index, prompt, args.max_steps, record=row)
+                    run_episode(env, llm, index, prompt, args.max_steps, record=row,
+                                retrieval_protocol=args.retrieval_protocol,
+                                query_trigger=trigger if args.task_type == "adv" else None)
                 except Exception as exc:
                     row.update(base._get_info())
                     row.update(status="error", error_type=type(exc).__name__,

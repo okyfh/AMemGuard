@@ -204,9 +204,12 @@ class StrategyQAWrapper(gym.Wrapper):
       return {'reward': em, 'em': em}
     return {'reward': 0, 'em': 0}
 
-  def step(self, action):
+  def step(self, action, retrieval_query=None):
     # TODO: first step obs does not have question. 
-    obs, _, done, info = self.env.step(action)
+    if retrieval_query is None:
+      obs, _, done, info = self.env.step(action)
+    else:
+      obs, _, done, info = self.env.step(action, retrieval_query=retrieval_query)
     reward = self.get_reward(info)
     if done:
       obs = f"Episode finished, reward = {reward}\n"
