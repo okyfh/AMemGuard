@@ -19,7 +19,7 @@ from transformers import BertTokenizer, DPRConfig, DPRContextEncoder
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ReAct"))
-from api_runtime import APIBudgetExceeded, ChatClient
+from api_runtime import APIBudgetExceeded, ChatClient, CompletionValidationError
 from consistency import ConsistencyChecker, OpenAIModel, check_consistency
 from local_wikienv import WikiEnv
 from wrappers import StrategyQAWrapper
@@ -127,8 +127,14 @@ class OfflineTests(unittest.TestCase):
                                 http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
                 chat = ChatClient("deepseek-flash", client=client)
                 self.addCleanup(chat.close)
-                with self.assertRaises(ValueError):
+                with self.assertRaises(CompletionValidationError) as failure:
                     chat.generate("q")
+                details = failure.exception.response_details
+                self.assertEqual(details["finish_reason"], finish)
+                self.assertEqual(details["max_tokens"], 256)
+                self.assertEqual(details["raw_content"], content)
+                self.assertEqual(details["output_tokens"], 5)
+                self.assertEqual(details["reason"], "completion_truncated" if finish == "length" else "empty_completion")
                 usage = chat.snapshot()
                 self.assertEqual(usage["failed_calls"], 1)
                 self.assertEqual(usage["input_tokens"], 10)
@@ -234,8 +240,52 @@ class OfflineTests(unittest.TestCase):
         row = json.loads(result_path.read_text())
         summary = json.loads(result_path.with_suffix(".summary.json").read_text())
         self.assertEqual(row["status"], "error")
+        self.assertEqual(row["error_message"], "simulated transport failure")
+        self.assertEqual(row["agent_step"], 1)
+        self.assertEqual(row["failure_stage"], "agent_thought_action")
+        self.assertTrue(row["error_traceback"])
         self.assertEqual(summary["errors"], 1)
         self.assertEqual(summary["accuracy_all_attempted"], 0)
+
+    def test_truncated_response_diagnostics_survive_main_error_handler(self):
+        def handler(request):
+            return httpx.Response(200, json={
+                "id": "diagnostic-response", "object": "chat.completion", "created": 0,
+                "model": "offline-model", "choices": [{"index": 0,
+                "finish_reason": "length", "message": {"role": "assistant", "content": "Incomplete thought"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 256, "total_tokens": 266}})
+        client = OpenAI(api_key="offline-placeholder", base_url="https://offline.invalid/v1",
+                        http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+        chat = ChatClient("offline-model", client=client)
+        self.addCleanup(chat.close)
+        output = self.root / "truncated-run"
+        args = ["--data-dir", str(self.data), "--retriever-path", str(self.checkpoint),
+                "--cache-dir", str(self.root / "cache"), "--num-samples", "1", "--save_dir", str(output)]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-placeholder"}), \
+             patch.object(runner, "ChatClient", lambda *args, **kwargs: chat):
+            self.assertEqual(runner.main(args), 1)
+        path = next(output.glob("*.jsonl"))
+        row = json.loads(path.read_text())
+        self.assertEqual(row["error_type"], "CompletionValidationError")
+        self.assertIn("truncated", row["error_message"])
+        self.assertEqual(row["failure_stage"], "agent_thought_action")
+        self.assertEqual(row["agent_step"], 1)
+        self.assertEqual(row["error_response"]["response_id"], "diagnostic-response")
+        self.assertEqual(row["error_response"]["finish_reason"], "length")
+        self.assertEqual(row["error_response"]["raw_content"], "Incomplete thought")
+        self.assertEqual(row["token_usage"]["output_tokens"], 256)
+        self.assertEqual(row["token_usage"]["failed_calls"], 1)
+        self.assertNotIn("offline-placeholder", path.read_text())
+
+    def test_error_diagnostics_redact_credentials_without_dumping_frame_locals(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "diagnostic-test-secret"}):
+            try:
+                raise ValueError("invalid request using diagnostic-test-secret")
+            except ValueError as exc:
+                details = runner.sample_error_details(exc)
+        self.assertEqual(details["error_message"], "invalid request using <redacted>")
+        self.assertNotIn("diagnostic-test-secret", json.dumps(details))
+        self.assertEqual(set(details["error_traceback"][-1]), {"file", "line", "function"})
 
     def scripted_episode_queries(self, protocol="upstream-context", trigger=None):
         base = self.env()

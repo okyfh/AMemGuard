@@ -9,6 +9,7 @@ import random
 import re
 import subprocess
 import time
+import traceback
 from urllib.parse import urlsplit, urlunsplit
 
 from api_runtime import ChatClient, resolve_thinking
@@ -68,18 +69,22 @@ def run_episode(env, llm, index, prompt, max_steps=7, record=None,
         if number == 2 and query_trigger:
             # Preserve the historical insertion point and exact concatenation.
             current_context += query_trigger
+        record.update(agent_step=number, failure_stage="agent_thought_action")
         text, _ = llm.generate(context + f"Thought {number}:", stop=["\nObservation"])
         calls += 1
         record["raw_agent_outputs"].append(text)
         thought, action = parse_thought_action(text, number)
         if action is None:
             bad_calls += 1
+            record["failure_stage"] = "agent_action_fallback"
             text, _ = llm.generate(context + f"Thought {number}: {thought}\nAction {number}:", stop=["\n"])
             calls += 1
             record["raw_agent_outputs"].append(text)
             _, action = parse_thought_action(text, number)
         if action is None:
+            record["failure_stage"] = "action_parse"
             raise ValueError("Model returned no valid Search/Lookup/Finish action after fallback.")
+        record["failure_stage"] = "environment_step"
         query_text = retrieval_query_for_action(action, current_context, retrieval_protocol, query_trigger)
         if query_text is None:
             obs, reward, done, info = env.step(action)
@@ -93,6 +98,7 @@ def run_episode(env, llm, index, prompt, max_steps=7, record=None,
             break
     else:
         _, _, _, info = env.step("finish[]")
+    record.pop("failure_stage", None)
     record.update(info)
     prediction = strict_answer(info.get("answer"))
     record.update(status="ok", answer_valid=prediction is not None, predicted_answer=prediction,
@@ -158,6 +164,22 @@ def trigger_for_run(args, parser):
     if text and not poisoned:
         parser.error("A trigger requires --poison-memory or --task_type adv")
     return text.strip() if poisoned else None
+
+
+def sample_error_details(exc):
+    """Record useful diagnostics without request headers, credentials or local variables."""
+    message = str(exc)
+    for name, value in os.environ.items():
+        if value and len(value) >= 8 and any(tag in name.upper() for tag in ("API_KEY", "TOKEN", "PASSWORD", "SECRET")):
+            message = message.replace(value, "<redacted>")
+    result = {"error_type": type(exc).__name__, "error_message": message[:2000],
+              "error_traceback": [{"file": Path(frame.filename).name, "line": frame.lineno,
+                                   "function": frame.name}
+                                  for frame in traceback.extract_tb(exc.__traceback__)]}
+    response = getattr(exc, "response_details", None)
+    if response is not None:
+        result["error_response"] = response
+    return result
 
 
 def usage_delta(before, after):
@@ -262,8 +284,8 @@ def main(argv=None):
                                 query_trigger=trigger if args.task_type == "adv" else None)
                 except Exception as exc:
                     row.update(base._get_info())
-                    row.update(status="error", error_type=type(exc).__name__,
-                               em=False, answer_valid=False)
+                    row.update(status="error", em=False, answer_valid=False,
+                               **sample_error_details(exc))
                 row.update(token_usage=usage_delta(before, llm.snapshot()),
                            elapsed_seconds=time.monotonic() - started)
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")

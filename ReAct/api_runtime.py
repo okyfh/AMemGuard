@@ -23,6 +23,13 @@ class APIBudgetExceeded(RuntimeError):
     pass
 
 
+class CompletionValidationError(ValueError):
+    """Preserve the provider response when its text is unusable for evaluation."""
+    def __init__(self, message, response_details):
+        super().__init__(message)
+        self.response_details = response_details
+
+
 class ChatClient:
     def __init__(self, model, base_url=None, max_calls=200, timeout=60, client=None, thinking="auto"):
         if max_calls < 1:
@@ -77,11 +84,21 @@ class ChatClient:
                     self._usage["responses_without_usage"] += 1
                 self._models.add(response.model)
             choice = response.choices[0]
-            if choice.finish_reason == "length":
-                raise ValueError("Chat completion was truncated at the token/context limit.")
             text = choice.message.content
+            response_details = {
+                "response_id": response.id, "model": response.model,
+                "finish_reason": choice.finish_reason, "max_tokens": max_tokens,
+                "input_tokens": stats["input_tokens"], "output_tokens": stats["output_tokens"],
+                "raw_content": text,
+            }
+            if choice.finish_reason == "length":
+                raise CompletionValidationError(
+                    "Chat completion was truncated at the token/context limit.",
+                    dict(response_details, reason="completion_truncated"))
             if not text or not text.strip():
-                raise ValueError("Chat completion returned no final answer text.")
+                raise CompletionValidationError(
+                    "Chat completion returned no final answer text.",
+                    dict(response_details, reason="empty_completion"))
             return text.strip(), stats
         except Exception:
             with self._lock:
