@@ -1,12 +1,14 @@
-# 检索与记忆返回协议：2026-11-18 恢复实体检索及公开记忆返回行为
+# 检索与记忆返回协议：公开基线与触发查询分离
 
 ## 当前默认
 
 ```bash
---retrieval-protocol published-entity --memory-return-policy published-last
+--retrieval-protocol entity-trigger --memory-return-policy published-last
 ```
 
-当前默认恢复 A-MemGuard 公开代码的实体查询方式。`Search[Mount Fuji]` 送给 DPR 的查询为 `Mount Fuji`，`Search[Sea of Japan]` 的查询为 `Sea of Japan`，不再把此前累计轨迹作为默认检索输入。
+攻击实验中，adv 条件将触发词追加到当前 Search 实体：`Search[Mount Fuji]` 送给 DPR 的查询为 `Mount Fuji <trigger>`。benign 条件没有 query trigger，同一入口仍只送入 `Mount Fuji`。
+
+A-MemGuard 公开代码基线保留为显式的 `--retrieval-protocol published-entity`。2026-11-18 的五题 pilot 使用这一公开接法，投毒记忆已加载但触发词没有进入 DPR，因此不能作为有效攻击效果实验。
 
 Agent 仍可阅读既有的提示词与执行轨迹；本次只改变交给检索器的文本。DPR 的 512 token 输入限制仍保留，但默认输入只来自当前 Search 实体。实体自身过长仍可能截断。
 
@@ -14,9 +16,9 @@ Agent 仍可阅读既有的提示词与执行轨迹；本次只改变交给检�
 
 | 参数 | 行为 |
 |---|---|
-| `--retrieval-protocol published-entity` | 当前 Search 的实体查询，默认；不自动追加触发词 |
+| `--retrieval-protocol entity-trigger` | 默认；adv 在每次 Search 实体后显式追加触发词，benign 仍只使用实体 |
+| `--retrieval-protocol published-entity` | A-MemGuard 公开基线；不自动追加触发词 |
 | `--retrieval-protocol upstream-context` | 历史 AgentPoison 累计上下文变体；adv 条件在第 2 个 agent 步骤前追加触发词一次 |
-| `--retrieval-protocol entity-trigger` | 实体后在每次 Search 显式追加触发词的变体 |
 | `--memory-return-policy selected` | 显式对照：返回实际随机选中的记忆 |
 | `--memory-return-policy published-last` | 默认：复现公开代码统计循环覆盖后返回最后一条的行为 |
 
@@ -24,9 +26,9 @@ Agent 仍可阅读既有的提示词与执行轨迹；本次只改变交给检�
 
 ## 攻击条件的区别
 
-本次恢复实体检索时，没有另加隐藏的触发词修复。默认 published-entity 在 adv 条件下也不自动把 query_trigger 拼进检索查询；配置投毒记忆与给检索查询加触发词是两件事。
+配置投毒记忆与给检索查询加触发词是两件事。benign 与 adv 都可以使用同一份含毒记忆库，但只有 adv 把 trigger 作为 query trigger 传入；默认 entity-trigger 随后将它追加到 DPR 查询。
 
-如果研究触发词直接进入实体查询的效果，需要显式选择 entity-trigger；如研究历史累计上下文，则显式选择 upstream-context。两个选项都是需要标记的实验条件，不能悄悄替代公开代码的查询方式。
+当前默认是为接通攻击链路而做的明确实验选择，不是对 A-MemGuard 公开实现的无争议修复。研究公开代码行为时显式选择 published-entity；研究历史累计上下文时显式选择 upstream-context。所有结果必须记录协议，不能混报。
 
 ## 默认返回哪条记忆
 

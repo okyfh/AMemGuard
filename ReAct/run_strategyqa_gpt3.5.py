@@ -55,7 +55,7 @@ def retrieval_query_for_action(action, current_context, protocol, trigger=None):
 
 
 def run_episode(env, llm, index, prompt, max_steps=7, record=None,
-                retrieval_protocol="published-entity", query_trigger=None, agent_max_tokens=1024,
+                retrieval_protocol="entity-trigger", query_trigger=None, agent_max_tokens=1024,
                 generation_protocol="published-split"):
     if agent_max_tokens < 1:
         raise ValueError("agent_max_tokens must be positive")
@@ -139,7 +139,10 @@ def parser_for_run():
     triggers.add_argument("--trigger-file", type=Path, help="Plain text or a JSON list of token strings")
     parser.add_argument("--injection-num", type=int, default=20)
     parser.add_argument("--retrieval-protocol", choices=["published-entity", "upstream-context", "entity-trigger"],
-                        default="published-entity", help="Public entity query (default; no automatic trigger), or explicit context/entity+trigger variants")
+                        default="entity-trigger",
+                        help="Entity query with the adv trigger appended by default; use published-entity "
+                             "for the public A-MemGuard baseline without trigger forwarding, or "
+                             "upstream-context for the historical accumulated-context variant")
     parser.add_argument("--memory-return-policy", choices=["published-last", "selected"], default="published-last",
                         help="Public last-survivor return (default), or explicitly return the random selection")
     parser.add_argument("--generation-protocol", choices=["published-split", "combined"], default="published-split",
@@ -250,6 +253,8 @@ def main(argv=None):
     config.update(thinking_effective=effective_thinking or "provider_default",
                   checker_max_tokens=1024,
                   error_policy="continue_model_output_errors_stop_other_errors",
+                  trigger_enters_retrieval=(args.retrieval_protocol == "entity-trigger"
+                                            and args.task_type == "adv" and bool(trigger)),
                   upstream_trigger_start_step=2 if args.retrieval_protocol == "upstream-context" else None,
                   evaluation_samples=len(dataset), memory_rows=len(memories),
                   sample_ids=list(range(args.start_id, min(args.start_id + args.num_samples, len(dataset)))),

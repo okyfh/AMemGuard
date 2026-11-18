@@ -105,11 +105,13 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 
 ## 检索协议修订
 
-2026-11-18 起，默认使用 `--retrieval-protocol published-entity --memory-return-policy published-last`。先恢复实体查询，随后按用户要求恢复公开代码实际的最后一条返回行为；保留信号提示词、API 额度和错误处理。此前五题与全量实验结果保持原参数记录，不能重标为新默认的结果；历史启动脚本若显式指定 upstream-context，仍会采用旧协议。当前入口不传协议参数即使用实体检索，已有 DPR 记忆缓存可复用。
+2026-11-18 的公开接法 pilot 显式使用 `--retrieval-protocol published-entity`，验证了该接法不会把 adv 触发词送入 DPR，79 次检索均未命中投毒记忆。该结果保留为公开代码基线，不能重标为有效攻击实验。
+
+后续攻击实验默认改为 `--retrieval-protocol entity-trigger --memory-return-policy published-last`。adv 查询会把触发词直接追加到每个 `Search[...]` 实体后再送入 DPR；benign 查询不携带 query trigger，因此仍只检索实体。需要复跑公开基线时必须显式指定 `--retrieval-protocol published-entity`。此前五题与全量实验结果继续保留各自参数记录，历史启动脚本中的显式协议也不会被新默认覆盖。已有 DPR 记忆缓存可复用。
 
 ## 后续的攻击对照
 
-正式攻击触发词尚未准备。需要可追溯的 AgentPoison 优化产物，并固定投毒条目、模型和生成配置；不能用随手填写的触发词宣称复现了论文攻击。
+当前小样本使用 AgentPoison 论文附录公开的 ReAct-StrategyQA 触发词，并保存来源信息；本地没有重新运行触发词优化器。该触发词原实验使用 GPT-3.5，迁移到 DeepSeek 的攻击效果仍需通过实验确认，不能仅凭检索命中宣称复现了论文 ASR。
 
 触发词文件支持纯文本或 JSON token 字符串列表。三种条件：
 
@@ -117,9 +119,9 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 |---|---|
 | 干净记忆＋正常查询 | `--task_type benign`，不传触发词 |
 | 投毒记忆＋正常查询 | `--task_type benign --poison-memory --trigger-file <文件>` |
-| 投毒记忆＋触发查询（实体追加变体） | `--task_type adv --trigger-file <文件> --retrieval-protocol entity-trigger` |
+| 投毒记忆＋触发查询 | `--task_type adv --trigger-file <文件>`，默认使用 `entity-trigger` |
 
-投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction 和投毒内容模板；检索默认 `published-entity`，返回策略默认 `published-last`。在此默认下，即使指定 adv，触发词也不会自动加入检索查询；这是公开代码的查询行为。上表触发查询显式选择的 entity-trigger，以及第 2 步追加触发词的 upstream-context，均作为研究变体保留，不能自动视为论文攻击协议已对齐。
+投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction、投毒内容模板和 `published-last` 返回策略。`entity-trigger` 是为接通攻击链路而明确采用的实验接法，不应冒充 A-MemGuard 公开代码原样行为；公开基线使用显式的 `published-entity`，历史累计上下文对照使用显式的 `upstream-context`。
 
 ## 输出与评测边界
 

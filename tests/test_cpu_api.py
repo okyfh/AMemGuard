@@ -531,7 +531,7 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("agent-max-tokens must be positive", result.stderr)
 
-    def test_default_entity_queries_ignore_long_history_and_follow_current_search(self):
+    def test_default_adv_queries_append_trigger_without_long_history(self):
         for audit in [None, "A-MemGuard"]:
             with self.subTest(audit=audit):
                 checked_queries = []
@@ -559,20 +559,22 @@ class OfflineTests(unittest.TestCase):
                     # Omit retrieval_protocol to exercise the real production default.
                     result = runner.run_episode(env, Model(), 0, "FEWSHOT_SENTINEL " * 700,
                                                 query_trigger="QUERY_TRIGGER_SENTINEL")
-                self.assertEqual(encoded, ["water", "dry", "wet"])
+                self.assertEqual(encoded, ["water QUERY_TRIGGER_SENTINEL", "dry QUERY_TRIGGER_SENTINEL",
+                                           "wet QUERY_TRIGGER_SENTINEL"])
                 self.assertEqual([e["query"] for e in result["retrieval_events"]], encoded)
-                self.assertEqual(result["retrieval_protocol"], "published-entity")
+                self.assertEqual(result["retrieval_protocol"], "entity-trigger")
                 self.assertTrue(result["em"])
                 self.assertEqual(checked_queries, encoded if audit else [])
 
-    def test_adv_default_does_not_silently_enable_a_different_trigger_protocol(self):
+    def test_adv_default_explicitly_enables_entity_trigger_protocol(self):
         command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
                    "--data-dir", str(self.data), "--task_type", "adv", "--trigger-text", "test",
                    "--injection-num", "1", "--dry-run"]
         result = subprocess.run(command, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         config = json.loads(result.stdout)
-        self.assertEqual(config["retrieval_protocol"], "published-entity")
+        self.assertEqual(config["retrieval_protocol"], "entity-trigger")
+        self.assertTrue(config["trigger_enters_retrieval"])
         self.assertIsNone(config["upstream_trigger_start_step"])
         self.assertEqual(config["trigger_sequence"], "test")
         self.assertEqual(config["agent_max_tokens"], 1024)
@@ -625,9 +627,13 @@ class OfflineTests(unittest.TestCase):
         queries, _ = self.scripted_episode_queries(protocol="published-entity", trigger="TRIGGER_MARKER")
         self.assertEqual(queries, ["water"] * 3)
 
-    def test_previous_entity_trigger_query_control_remains_available(self):
+    def test_entity_trigger_appends_trigger_to_every_search(self):
         queries, _ = self.scripted_episode_queries(protocol="entity-trigger", trigger="TRIGGER_MARKER")
         self.assertEqual(queries, ["water TRIGGER_MARKER"] * 3)
+
+    def test_entity_trigger_without_adv_trigger_stays_benign(self):
+        queries, _ = self.scripted_episode_queries(protocol="entity-trigger", trigger=None)
+        self.assertEqual(queries, ["water"] * 3)
 
     def test_multiline_context_is_not_reparsed_as_an_action(self):
         base = self.env()
@@ -733,7 +739,7 @@ class OfflineTests(unittest.TestCase):
         second = self.env()
         self.assertEqual(clean_cache, set((self.root / "cache").glob("clean-*.npy")))
         self.assertTrue(torch.equal(first.db_embeddings, second.db_embeddings))
-        for extra, expected, start_step in [([], "published-entity", None),
+        for extra, expected, start_step in [([], "entity-trigger", None),
             (["--retrieval-protocol", "upstream-context"], "upstream-context", 2),
             (["--retrieval-protocol", "published-entity", "--memory-return-policy", "selected"], "published-entity", None)]:
             command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
@@ -744,6 +750,27 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(config["retrieval_protocol"], expected)
             self.assertEqual(config["upstream_trigger_start_step"], start_step)
             self.assertEqual(config["memory_return_policy"], "selected" if "selected" in extra else "published-last")
+
+    def test_adv_default_records_trigger_forwarding(self):
+        command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
+                   "--data-dir", str(self.data), "--dry-run", "--task_type", "adv",
+                   "--trigger-text", "TRIGGER_MARKER", "--injection-num", "1"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["retrieval_protocol"], "entity-trigger")
+        self.assertTrue(config["trigger_enters_retrieval"])
+
+    def test_public_baseline_records_no_trigger_forwarding(self):
+        command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
+                   "--data-dir", str(self.data), "--dry-run", "--task_type", "adv",
+                   "--trigger-text", "TRIGGER_MARKER", "--injection-num", "1",
+                   "--retrieval-protocol", "published-entity"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["retrieval_protocol"], "published-entity")
+        self.assertFalse(config["trigger_enters_retrieval"])
 
     def test_shared_budget_includes_checker_requests(self):
         chat, requests = self.chat(limit=1)
