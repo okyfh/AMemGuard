@@ -23,7 +23,11 @@ class APIBudgetExceeded(RuntimeError):
     pass
 
 
-class CompletionValidationError(ValueError):
+class ModelOutputError(ValueError):
+    """A model response failed validation for one sample, not the whole run."""
+
+
+class CompletionValidationError(ModelOutputError):
     """Preserve the provider response when its text is unusable for evaluation."""
     def __init__(self, message, response_details):
         super().__init__(message)

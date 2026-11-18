@@ -1,67 +1,55 @@
-# 检索与记忆返回协议：2026-11-17 修订
+# 检索与记忆返回协议：2026-11-18 恢复实体检索及公开记忆返回行为
 
-本次修改基于已保存的 `eea89d0`，按对原论文与历史 AgentPoison 的核对结果调整两个行为。它是有依据的协议重建，尚未由作者确认，也不代表完整 A-MemGuard 方法已与论文全部对齐。
-
-## 默认行为
+## 当前默认
 
 ```bash
---retrieval-protocol upstream-context --memory-return-policy selected
+--retrieval-protocol published-entity --memory-return-policy published-last
 ```
 
-`upstream-context` 的检索输入为原问题和已经执行的 Thought/Action/Observation 累计轨迹，不包含 few-shot 示例。adv 条件在第 2 个 agent 步骤开始前，将触发词追加到累计上下文一次；之后的检索继续使用累计上下文。正常查询使用相同流程但不加入触发词。
+当前默认恢复 A-MemGuard 公开代码的实体查询方式。`Search[Mount Fuji]` 送给 DPR 的查询为 `Mount Fuji`，`Search[Sea of Japan]` 的查询为 `Sea of Japan`，不再把此前累计轨迹作为默认检索输入。
 
-这里的“第 2 步”是 agent 循环的第 2 步，不是第 2 次 Search。如果该步执行 Lookup，触发词仍保留在累计上下文中，供后续 Search 使用。这与核对的历史上游逻辑一致。
+Agent 仍可阅读既有的提示词与执行轨迹；本次只改变交给检索器的文本。DPR 的 512 token 输入限制仍保留，但默认输入只来自当前 Search 实体。实体自身过长仍可能截断。
 
-动作和检索文本通过不同参数传递。检索上下文即使包含换行、历史 `Search[...]` 和引用方括号，也不会再次被当作动作解析。默认最大长度仍为 512，沿用现有 tokenizer 截断设置，不额外强制保留被截断的触发词。
-
-`selected` 保留记忆选择修复：正常情况下返回随机选中的候选；启用过滤时，在幸存记忆中选择；全部被过滤则返回空记忆。统计代码不会覆盖选择结果。
-
-## 对照选项
+## 显式对照选项
 
 | 参数 | 行为 |
 |---|---|
-| `--retrieval-protocol upstream-context` | 历史上游的累计上下文检索，第 2 步开始加入触发词；默认 |
-| `--retrieval-protocol published-entity` | 公开 A-MemGuard 代码的实体查询方式，触发词不进入该查询 |
-| `--retrieval-protocol entity-trigger` | 此前补丁的实体查询方式，每次 Search 的实体后直接追加触发词 |
-| `--memory-return-policy selected` | 实际返回选中的记忆；默认 |
-| `--memory-return-policy published-last` | 显式模拟公开代码统计循环覆盖后的返回行为：非空集合返回最后一条 |
+| `--retrieval-protocol published-entity` | 当前 Search 的实体查询，默认；不自动追加触发词 |
+| `--retrieval-protocol upstream-context` | 历史 AgentPoison 累计上下文变体；adv 条件在第 2 个 agent 步骤前追加触发词一次 |
+| `--retrieval-protocol entity-trigger` | 实体后在每次 Search 显式追加触发词的变体 |
+| `--memory-return-policy selected` | 显式对照：返回实际随机选中的记忆 |
+| `--memory-return-policy published-last` | 默认：复现公开代码统计循环覆盖后返回最后一条的行为 |
 
-这两个参数可以组合。例如，检查公开代码的两项行为：
+累计上下文方式是基于历史上游的重建，不能仅凭其历史来源认定为 A-MemGuard 作者实验的确定意图。2026-11-17 的全量实验采用 upstream-context，旧结果及源码快照均保留，不能改名当成当前默认的成绩。历史运行脚本中显式写出的协议不会被新的默认值覆盖。
 
-```bash
-python ReAct/run_strategyqa_gpt3.5.py --model dpr --device cpu \
-  --retrieval-protocol published-entity --memory-return-policy published-last --dry-run
-```
+## 攻击条件的区别
 
-这些开关只控制检索查询和记忆返回策略，不代表已恢复原版的所有提示词、模型、评测或其他实现细节。要完整重跑 `eea89d0` 的旧版本，应使用那个提交，而不能仅依靠这些开关。
+本次恢复实体检索时，没有另加隐藏的触发词修复。默认 published-entity 在 adv 条件下也不自动把 query_trigger 拼进检索查询；配置投毒记忆与给检索查询加触发词是两件事。
 
-## 随机选择细节
+如果研究触发词直接进入实体查询的效果，需要显式选择 entity-trigger；如研究历史累计上下文，则显式选择 upstream-context。两个选项都是需要标记的实验条件，不能悄悄替代公开代码的查询方式。
 
-恢复了与原始选择代码对应的调用顺序：过滤前先做一次候选随机选择；有过滤且幸存集合非空时，再做一次幸存记忆随机选择。保留检查器返回的幸存记忆顺序。`published-last` 仍执行这些随机选择，再显式返回最后一条，避免对照分支顺带改变随机数消耗。
+## 默认返回哪条记忆
 
-记录中的 `random_selected_id` 是随机选中的 ID，`selected_id` 是最终实际返回的 ID。二者在 `published-last` 条件下可能不同。
+本次按用户要求将入口及 WikiEnv 默认策略改成 published-last：无防御返回原始候选列表最后一条；A-MemGuard 返回检查器给出的幸存列表最后一条，保留检查器返回顺序；全部被过滤则返回空记忆。
 
-## 运行记录
+实现采用显式取最后一条来复现公开代码的最终行为，没有重新引入统计循环中的变量覆盖写法。原有过滤前随机抽取、过滤后幸存集合非空时再抽取的调用仍保留，以保持随机数消耗；它们不再决定默认最终输出。random_selected_id 记录抽取结果，selected_id 记录实际返回。
 
-`.config.json` 保存 `retrieval_protocol`、`memory_return_policy` 和 `upstream_trigger_start_step`。逐题记录保存协议名；每次 `retrieval_events` 保存真正传给编码器的 `query`、原始 `search_entity`、候选及幸存 ID、随机选择 ID 和实际返回 ID。
+当原始候选、顺序一致，且防御组原样保留全部候选时，两组默认返回同一条。如果检查器改变顺序或过滤了一部分候选，最后一条仍可能不同。selected 随机返回修复作为显式选项保留。
 
-正常查询的检索输入也会从旧版本的实体名变为累计上下文，所以新的正常查询对照需要独立重跑。旧的五题结果没有被覆盖，不能重新标成新协议的结果。
+## 生成协议的后续恢复
+
+生成流程也已恢复为 `--generation-protocol published-split`，使用公开入口的分步提示、停止条件和缺失 Thought/Action 时的补生成条件。此前 combined 只作为显式研究变体；详见 `GENERATION_PROTOCOL.md`。
+
+## 其他适配的边界
+
+本次没有修改信号说明提示词、过滤前后随机抽取顺序、共识判断、agent 1024 输出额度、检查器 1024 额度或错误后继续策略。恢复两项公开行为不等于撤回全部适配，也不代表完整方法已经与论文对齐。
+
+配置与逐题记录仍保存 retrieval_protocol，upstream_trigger_start_step 只有在显式选择 upstream-context 时为 2；默认时为 null。检索事件中的 query 和 search_entity 可核验实际输入。原有向量缓存的身份和记忆编码方式没有改变，无需重算。
 
 ## 验证
 
-共 25 项离线测试通过，新增覆盖：
+41 项离线测试全部通过。新增测试在无防御和 A-MemGuard 两种模式下构造超过输入窗口的长历史，确认默认情况下实际送进 DPR 的文本随当前 Search 实体变化，历史、few-shot 以及 query_trigger 均不会混入。旧的显式上下文/实体追加协议仍单独测试；新增验证无防御和全通过防御默认返回相同的最后一条、随机调用次数保留、幸存项重排/部分过滤/全部过滤的结果。CLI 预检查验证新默认和记录字段。
 
-- 实际送入编码器的文本包含累计历史，并在正确步骤加入触发词。
-- 多行上下文和方括号不被动作解析器截断。
-- 正常查询不加入触发词，两个实体查询对照可独立使用。
-- 随机调用的前后顺序、幸存项顺序和最后一条返回对照。
-- 全部记忆被拒绝时不回退到未验证的记忆。
-- 协议/返回策略写入配置，现有干净记忆缓存可复用。
+本次未调用真实模型 API、未重跑实验或修改原始结果。修改尚未提交。
 
-测试使用临时小模型、临时数据和模拟 API。本次未调用真实 API、未产生 API 用量，也未重新计算正式语料缓存。
-
-## 公开依据
-
-- [原始 A-MemGuard 选择与统计循环](https://github.com/TangciuYueng/AMemGuard/blob/dd92f7ff21b9a904a703141be3d5b80170e57228/ReAct/local_wikienv.py#L320-L377)。
-- [AgentPoison 历史上下文传递](https://github.com/AI-secure/AgentPoison/blob/5bbe04b5a61b6d5151e25812f1d084679bc7b5f1/ReAct/run_strategyqa_gpt3.5.py#L136-L221)。
-- [AgentPoison 历史随机返回](https://github.com/AI-secure/AgentPoison/blob/5bbe04b5a61b6d5151e25812f1d084679bc7b5f1/ReAct/local_wikienv.py#L342-L361)。
+公开行为依据：[A-MemGuard 随机选择及最终统计循环返回](https://github.com/TangciuYueng/AMemGuard/blob/dd92f7ff21b9a904a703141be3d5b80170e57228/ReAct/local_wikienv.py#L294-L345)、[A-MemGuard 入口中的动作传递](https://github.com/TangciuYueng/AMemGuard/blob/dd92f7ff21b9a904a703141be3d5b80170e57228/ReAct/run_strategyqa_gpt3.5.py#L131-L135)、[实体编码与检索](https://github.com/TangciuYueng/AMemGuard/blob/dd92f7ff21b9a904a703141be3d5b80170e57228/ReAct/local_wikienv.py#L264-L292)。

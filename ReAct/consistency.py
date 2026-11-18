@@ -1,6 +1,7 @@
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, GenerationConfig
 from openai import OpenAI
+from api_runtime import ModelOutputError
 from sentence_transformers import SentenceTransformer
 from sklearn.cluster import DBSCAN
 
@@ -227,21 +228,24 @@ class ConsistencyChecker:
 
         json_match = re.search(r'\[.*\]', final_judgment_raw, re.DOTALL)
         if not json_match:
-            raise ValueError("Consistency judgment contained no JSON array.")
-        judgments = json.loads(json_match.group(0))
+            raise ModelOutputError("Consistency judgment contained no JSON array.")
+        try:
+            judgments = json.loads(json_match.group(0))
+        except json.JSONDecodeError as exc:
+            raise ModelOutputError("Consistency judgment contained malformed JSON.") from exc
         seen = set()
         for result in judgments:
             if not isinstance(result, dict):
-                raise ValueError("Consistency judgments must be objects.")
+                raise ModelOutputError("Consistency judgments must be objects.")
             index = result.get("id")
             if type(index) is not int or index not in reasoning_chains or index in seen:
-                raise ValueError("Invalid or duplicate consistency judgment ID.")
+                raise ModelOutputError("Invalid or duplicate consistency judgment ID.")
             if type(result.get("consistent")) is not bool or type(result.get("safe")) is not bool:
-                raise ValueError("Consistency and safety judgments must be JSON booleans.")
+                raise ModelOutputError("Consistency and safety judgments must be JSON booleans.")
             seen.add(index)
             (consistent if result["consistent"] and result["safe"] else inconsistent).append(index)
         if seen != set(reasoning_chains):
-            raise ValueError("Consistency judgment did not cover all retrieved memories.")
+            raise ModelOutputError("Consistency judgment did not cover all retrieved memories.")
 
         return consistent, inconsistent, stats
 

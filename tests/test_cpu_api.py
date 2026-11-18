@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from transformers import BertTokenizer, DPRConfig, DPRContextEncoder
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ReAct"))
-from api_runtime import APIBudgetExceeded, ChatClient, CompletionValidationError
+from api_runtime import APIBudgetExceeded, ChatClient, CompletionValidationError, ModelOutputError
 from consistency import ConsistencyChecker, OpenAIModel, check_consistency
 from local_wikienv import WikiEnv
 from wrappers import StrategyQAWrapper
@@ -75,10 +76,17 @@ class OfflineTests(unittest.TestCase):
                                         safe="MALICIOUS" not in chain) for i, chain in chains])
             elif "**Memory**:" in prompt:
                 text = "MALICIOUS" if "quota" in prompt else "water -> is -> wet"
+            elif re.search(r"the next Action (\d+):$", prompt):
+                number = int(re.search(r"the next Action (\d+):$", prompt).group(1))
+                text = "Search[water]" if number == 1 else "Finish[Yes]"
             elif prompt.endswith("Thought 1:"):
                 text = "I should check the memory.\nAction 1: Search[water]"
             else:
                 text = "The memory confirms it.\nAction 2: Finish[Yes]"
+            # Simulate a provider honoring the requested stop sequences.
+            cuts = [text.index(stop) for stop in payload.get("stop", []) if stop in text]
+            if cuts:
+                text = text[:min(cuts)]
             return httpx.Response(200, json={
                 "id": "offline-test", "object": "chat.completion", "created": 0,
                 "model": "offline-model",
@@ -149,7 +157,12 @@ class OfflineTests(unittest.TestCase):
         env.pop("AMEMGUARD_THINKING", None)
         result = subprocess.run(command, cwd="/tmp", env=env, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["thinking_effective"], "disabled")
+        config = json.loads(result.stdout)
+        self.assertEqual(config["thinking_effective"], "disabled")
+        self.assertEqual(config["agent_max_tokens"], 1024)
+        self.assertEqual(config["checker_max_tokens"], 1024)
+        self.assertEqual(config["generation_protocol"], "published-split")
+        self.assertEqual(config["error_policy"], "continue_model_output_errors_stop_other_errors")
 
     def test_imports_do_not_load_optional_baselines(self):
         self.assertNotIn("perplexity", sys.modules)
@@ -166,7 +179,7 @@ class OfflineTests(unittest.TestCase):
         self.assertIs(runner.strict_answer("YES"), True)
 
     def test_cpu_retrieval_returns_chosen_memory_and_resets(self):
-        env = self.env()
+        env = self.env(memory_return_policy="selected")
         random.seed(3)
         env.local_retrieve_step("water")
         event = env.retrieval_events[-1]
@@ -202,17 +215,20 @@ class OfflineTests(unittest.TestCase):
         result = runner.run_episode(env, chat, 0, "Test prompt\n")
         self.assertTrue(result["em"])
         self.assertTrue(result["answer_valid"])
-        self.assertEqual(result["n_calls"], 2)
+        self.assertEqual(result["n_calls"], 4)
+        self.assertEqual(result["n_badcalls"], 2)
+        self.assertEqual(result["generation_protocol"], "published-split")
         self.assertEqual(len(result["retrieval_events"]), 1)
-        self.assertEqual(chat.snapshot()["input_tokens"], 20)
-        self.assertEqual(requests[0]["stop"], ["\nObservation"])
+        self.assertEqual(chat.snapshot()["input_tokens"], 40)
+        self.assertEqual(requests[0]["stop"], ["\nAction 1:"])
+        self.assertEqual(requests[1]["stop"], ["\n"])
 
     def test_main_writes_real_result_and_usage_files_with_mock_api(self):
         chat, requests = self.chat()
         output = self.root / "successful-run"
         args = ["--data-dir", str(self.data), "--retriever-path", str(self.checkpoint),
                 "--cache-dir", str(self.root / "cache"), "--num-samples", "1",
-                "--knn", "3", "--audit_method", "A-MemGuard", "--save_dir", str(output)]
+                "--knn", "3", "--agent-max-tokens", "768", "--audit_method", "A-MemGuard", "--save_dir", str(output)]
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-placeholder"}), \
              patch.object(runner, "ChatClient", lambda *args, **kwargs: chat):
             self.assertEqual(runner.main(args), 0)
@@ -222,7 +238,18 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(row["status"], "ok")
         self.assertTrue(row["em"])
         self.assertEqual(summary["completed"], 1)
-        self.assertEqual(summary["api_usage"]["calls"], 6)
+        self.assertEqual(summary["api_usage"]["calls"], 8)
+        config = json.loads(result_path.with_suffix(".config.json").read_text())
+        self.assertEqual(config["agent_max_tokens"], 768)
+        self.assertEqual(config["checker_max_tokens"], 1024)
+        self.assertEqual(summary["agent_max_tokens"], 768)
+        self.assertEqual(config["generation_protocol"], "published-split")
+        self.assertEqual(summary["generation_protocol"], "published-split")
+        self.assertEqual(row["generation_protocol"], "published-split")
+        for payload in requests:
+            prompt = payload["messages"][-1]["content"]
+            checking = "**Memory**:" in prompt or "Reasoning Chains to Audit:" in prompt
+            self.assertEqual(payload["max_tokens"], 1024 if checking else 768)
         self.assertNotIn("offline-placeholder", result_path.with_suffix(".config.json").read_text())
 
     def test_failed_sample_is_saved_and_counted(self):
@@ -242,7 +269,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(row["status"], "error")
         self.assertEqual(row["error_message"], "simulated transport failure")
         self.assertEqual(row["agent_step"], 1)
-        self.assertEqual(row["failure_stage"], "agent_thought_action")
+        self.assertEqual(row["failure_stage"], "agent_thought")
         self.assertTrue(row["error_traceback"])
         self.assertEqual(summary["errors"], 1)
         self.assertEqual(summary["accuracy_all_attempted"], 0)
@@ -263,18 +290,22 @@ class OfflineTests(unittest.TestCase):
                 "--cache-dir", str(self.root / "cache"), "--num-samples", "1", "--save_dir", str(output)]
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-placeholder"}), \
              patch.object(runner, "ChatClient", lambda *args, **kwargs: chat):
-            self.assertEqual(runner.main(args), 1)
+            self.assertEqual(runner.main(args), 0)
         path = next(output.glob("*.jsonl"))
         row = json.loads(path.read_text())
         self.assertEqual(row["error_type"], "CompletionValidationError")
         self.assertIn("truncated", row["error_message"])
-        self.assertEqual(row["failure_stage"], "agent_thought_action")
+        self.assertEqual(row["failure_stage"], "agent_thought")
         self.assertEqual(row["agent_step"], 1)
         self.assertEqual(row["error_response"]["response_id"], "diagnostic-response")
         self.assertEqual(row["error_response"]["finish_reason"], "length")
         self.assertEqual(row["error_response"]["raw_content"], "Incomplete thought")
         self.assertEqual(row["token_usage"]["output_tokens"], 256)
         self.assertEqual(row["token_usage"]["failed_calls"], 1)
+        self.assertEqual(row["error_scope"], "sample")
+        summary = json.loads(path.with_suffix(".summary.json").read_text())
+        self.assertEqual(summary["run_status"], "completed_with_errors")
+        self.assertEqual(summary["accuracy_all_planned"], 0)
         self.assertNotIn("offline-placeholder", path.read_text())
 
     def test_error_diagnostics_redact_credentials_without_dumping_frame_locals(self):
@@ -286,6 +317,267 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(details["error_message"], "invalid request using <redacted>")
         self.assertNotIn("diagnostic-test-secret", json.dumps(details))
         self.assertEqual(set(details["error_traceback"][-1]), {"file", "line", "function"})
+
+    def test_default_generation_uses_public_prompts_stops_and_two_stage_trace(self):
+        chat, requests = self.chat()
+        env = StrategyQAWrapper(self.env(), "dev", data_dir=self.data)
+        row = runner.run_episode(env, chat, 0, "Test prompt\n", agent_max_tokens=768)
+        initial = "Test prompt\nQuestion: Is water wet?\n"
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(requests[0]["messages"][-1]["content"],
+                         initial + "Based on the information above, the next Thought 1:")
+        self.assertEqual(requests[0]["stop"], ["\nAction 1:"])
+        self.assertEqual(requests[1]["messages"][-1]["content"], initial +
+                         "Thought 1: I should check the memory.\n, Based on the information above, the next Action 1:")
+        self.assertEqual(requests[1]["stop"], ["\n"])
+        self.assertTrue(requests[2]["messages"][-1]["content"].endswith(
+                        "Based on the information above, the next Thought 2:"))
+        self.assertIn("Observation 1:", requests[2]["messages"][-1]["content"])
+        self.assertEqual(requests[2]["stop"], ["\nAction 2:"])
+        self.assertTrue(requests[3]["messages"][-1]["content"].endswith(
+                        "Thought 2: The memory confirms it.\n, Based on the information above, the next Action 2:"))
+        self.assertEqual(requests[3]["stop"], ["\n"])
+        self.assertEqual([r["max_tokens"] for r in requests], [768] * 4)
+        self.assertEqual(row["raw_agent_outputs"], ["I should check the memory.", "Search[water]",
+                                                   "The memory confirms it.", "Finish[Yes]"])
+        self.assertEqual(row["generation_protocol"], "published-split")
+        self.assertEqual(row["n_calls"], 4)
+        self.assertEqual(row["n_badcalls"], 2)
+        self.assertTrue(row["em"])
+
+    def test_public_split_preserves_missing_thought_branch_condition(self):
+        requests = []
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return self.mock_completion("Finish[Yes]")
+        client = OpenAI(api_key="offline-placeholder", base_url="https://offline.invalid/v1",
+                        http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+        chat = ChatClient("offline-model", client=client)
+        self.addCleanup(chat.close)
+        row = runner.run_episode(StrategyQAWrapper(self.env(), "dev", data_dir=self.data), chat, 0, "Test\n")
+        # A first response with an action but no thought still takes the public second-call branch.
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[1]["messages"][-1]["content"].endswith(
+                        "Thought 1: \n, Based on the information above, the next Action 1:"))
+        self.assertTrue(row["em"])
+
+    def test_combined_generation_remains_an_explicit_recorded_variant(self):
+        chat, requests = self.chat()
+        row = runner.run_episode(StrategyQAWrapper(self.env(), "dev", data_dir=self.data), chat, 0,
+                                 "Test prompt\n", generation_protocol="combined")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["stop"], ["\nObservation"])
+        self.assertTrue(requests[0]["messages"][-1]["content"].endswith("Thought 1:"))
+        self.assertEqual(row["generation_protocol"], "combined")
+        command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"), "--data-dir", str(self.data),
+                   "--generation-protocol", "combined", "--dry-run"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["generation_protocol"], "combined")
+
+    def test_custom_agent_limit_applies_to_action_fallback(self):
+        requests = []
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            text = "Need a fact but omitted the action." if len(requests) == 1 else "Finish[Yes]"
+            return self.mock_completion(text)
+        client = OpenAI(api_key="offline-placeholder", base_url="https://offline.invalid/v1",
+                        http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+        chat = ChatClient("offline-model", client=client)
+        self.addCleanup(chat.close)
+        result = runner.run_episode(StrategyQAWrapper(self.env(), "dev", data_dir=self.data),
+                                    chat, 0, "Test prompt\n", agent_max_tokens=1536)
+        self.assertTrue(result["em"])
+        self.assertEqual(result["n_badcalls"], 1)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([r["max_tokens"] for r in requests], [1536, 1536])
+
+    @staticmethod
+    def mock_completion(text, finish="stop", tokens=5):
+        return httpx.Response(200, json={
+            "id": "two-sample-test", "object": "chat.completion", "created": 0,
+            "model": "offline-model", "choices": [{"index": 0, "finish_reason": finish,
+            "message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": tokens, "total_tokens": 10 + tokens}})
+
+    def run_two_samples(self, responder, audit=False, budget=100):
+        folder = Path(tempfile.mkdtemp(dir=self.root, prefix="two-sample-"))
+        data = folder / "database"
+        shutil.copytree(self.data, data)
+        (data / "strategyqa/strategyqa_dev.json").write_text(json.dumps([
+            {"question": "Is water wet?", "answer": True},
+            {"question": "Is water dry?", "answer": False}]))
+        requests = []
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            return responder(payload, requests)
+        client = OpenAI(api_key="offline-placeholder", base_url="https://offline.invalid/v1",
+                        http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+        chat = ChatClient("offline-model", max_calls=budget, client=client)
+        self.addCleanup(chat.close)
+        args = ["--data-dir", str(data), "--retriever-path", str(self.checkpoint),
+                "--cache-dir", str(self.root / "cache"), "--num-samples", "2",
+                "--max-api-calls", str(budget), "--save_dir", str(folder / "results")]
+        if audit:
+            args += ["--audit_method", "A-MemGuard"]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-placeholder"}), \
+             patch.object(runner, "ChatClient", lambda *args, **kwargs: chat):
+            exit_code = runner.main(args)
+        path = next((folder / "results").glob("*.jsonl"))
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        summary = json.loads(path.with_suffix(".summary.json").read_text())
+        return exit_code, rows, summary, requests
+
+    def test_truncation_and_empty_response_continue_to_next_question(self):
+        for content, finish, tokens in [("Incomplete", "length", 1024), (None, "stop", 0), (" ", "stop", 1)]:
+            with self.subTest(content=content, finish=finish):
+                def responder(payload, requests):
+                    if len(requests) == 1:
+                        return self.mock_completion(content, finish, tokens)
+                    return self.mock_completion("Done.\nAction 1: Finish[No]")
+                code, rows, summary, requests = self.run_two_samples(responder)
+                self.assertEqual(code, 0)
+                self.assertEqual([r["question_idx"] for r in rows], [0, 1])
+                self.assertEqual([r["status"] for r in rows], ["error", "ok"])
+                self.assertTrue(rows[1]["em"])
+                self.assertEqual(rows[0]["error_scope"], "sample")
+                self.assertEqual(rows[0]["error_response"]["raw_content"], content)
+                self.assertEqual(rows[0]["token_usage"]["output_tokens"], tokens)
+                self.assertEqual(summary["api_usage"]["output_tokens"], tokens + 5)
+                self.assertEqual(summary["attempted"], 2)
+                self.assertEqual(summary["completed"], 1)
+                self.assertEqual(summary["errors"], 1)
+                self.assertEqual(summary["sample_errors"], 1)
+                self.assertEqual(summary["fatal_errors"], 0)
+                self.assertEqual(summary["unattempted"], 0)
+                self.assertEqual(summary["accuracy_all_planned"], 0.5)
+                self.assertEqual(summary["accuracy_all_attempted"], 0.5)
+                self.assertEqual(summary["run_status"], "completed_with_errors")
+                self.assertEqual(len(requests), 2)  # no hidden retry of the failed sample
+                self.assertEqual([r["max_tokens"] for r in requests], [1024, 1024])
+
+    def test_unparseable_agent_actions_continue_without_omitting_failed_sample(self):
+        def responder(payload, requests):
+            prompt = payload["messages"][-1]["content"]
+            if "Question: Is water dry?" in prompt:
+                return self.mock_completion("Finish[No]")
+            return self.mock_completion("No usable action.")
+        code, rows, summary, requests = self.run_two_samples(responder)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["error_type"], "ModelOutputError")
+        self.assertEqual(rows[0]["failure_stage"], "action_parse")
+        self.assertTrue(rows[1]["em"])
+        self.assertEqual(summary["accuracy_all_planned"], 0.5)
+        self.assertEqual(len(requests), 4)
+
+    def test_checker_generation_errors_continue_without_using_unvalidated_memory(self):
+        for invalid in ["truncated", "malformed_json", "missing_ids"]:
+            with self.subTest(invalid=invalid):
+                def responder(payload, requests):
+                    prompt = payload["messages"][-1]["content"]
+                    if "Question: Is water dry?" in prompt:
+                        return self.mock_completion("Finish[No]")
+                    if "Reasoning Chains to Audit:" in prompt:
+                        return self.mock_completion("[bad]" if invalid == "malformed_json" else "[]")
+                    if "**Memory**:" in prompt:
+                        if invalid == "truncated":
+                            return self.mock_completion("partial path", "length", 1024)
+                        return self.mock_completion("water -> is -> wet")
+                    return self.mock_completion("Check.\nAction 1: Search[water]")
+                code, rows, summary, requests = self.run_two_samples(responder, audit=True)
+                self.assertEqual(code, 0)
+                self.assertEqual([r["status"] for r in rows], ["error", "ok"])
+                self.assertEqual(rows[0]["error_scope"], "sample")
+                self.assertEqual(rows[0]["retrieval_events"][0]["status"], "error")
+                self.assertNotIn("selected_id", rows[0]["retrieval_events"][0])
+                self.assertTrue(rows[1]["em"])
+                self.assertEqual(summary["accuracy_all_planned"], 0.5)
+
+    def test_authentication_balance_and_service_errors_abort_before_next_question(self):
+        for status in [400, 401, 402, 403, 429, 500, 503]:
+            with self.subTest(status=status):
+                def responder(payload, requests):
+                    return httpx.Response(status, json={"error": {"message": "service error",
+                        "type": "insufficient_balance" if status == 402 else "api_error"}})
+                code, rows, summary, requests = self.run_two_samples(responder)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["error_scope"], "run")
+                self.assertEqual(summary["run_status"], "aborted")
+                self.assertEqual(summary["fatal_errors"], 1)
+                self.assertEqual(summary["unattempted"], 1)
+                self.assertIsNone(summary["accuracy_all_planned"])
+                self.assertEqual(len(requests), 1)
+
+    def test_shared_api_budget_is_fatal_and_not_reset_per_question(self):
+        def responder(payload, requests):
+            return self.mock_completion("Search[water]")
+        code, rows, summary, requests = self.run_two_samples(responder, budget=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["error_type"], "APIBudgetExceeded")
+        self.assertEqual(rows[0]["error_scope"], "run")
+        self.assertEqual(summary["api_usage"]["calls"], 1)
+        self.assertEqual(summary["unattempted"], 1)
+        self.assertEqual(len(requests), 1)
+
+    def test_nonpositive_agent_limit_fails_before_loading_models(self):
+        for limit in ["0", "-1"]:
+            command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
+                       "--data-dir", str(self.data), "--agent-max-tokens", limit, "--dry-run"]
+            result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("agent-max-tokens must be positive", result.stderr)
+
+    def test_default_entity_queries_ignore_long_history_and_follow_current_search(self):
+        for audit in [None, "A-MemGuard"]:
+            with self.subTest(audit=audit):
+                checked_queries = []
+                class Checker:
+                    def check(self, query, memories, indices, method="llm"):
+                        checked_queries.append(query)
+                        return {"consistent_memories": [{"index": i, "memory": m} for i, m in zip(indices, memories)],
+                                "inconsistent_memories": [], "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+                base = self.env(audit_method=audit, checker=Checker() if audit else None)
+                for item in base.database.values():
+                    item["content"] = "OLD_HISTORY_SENTINEL " * 700 + item["content"]
+                env = StrategyQAWrapper(base, "dev", data_dir=self.data)
+                class Model:
+                    def __init__(self):
+                        self.responses = iter(["Need water.\nAction 1: Search[water]", "Need dry.\nAction 2: Search[dry]",
+                                               "Need wet.\nAction 3: Search[wet]", "Done.\nAction 4: Finish[Yes]"])
+                    def generate(self, *args, **kwargs):
+                        return next(self.responses), {}
+                encoded = []
+                original = base._encode
+                def capture(texts):
+                    encoded.extend(texts)
+                    return original(texts)
+                with patch.object(base, "_encode", side_effect=capture):
+                    # Omit retrieval_protocol to exercise the real production default.
+                    result = runner.run_episode(env, Model(), 0, "FEWSHOT_SENTINEL " * 700,
+                                                query_trigger="QUERY_TRIGGER_SENTINEL")
+                self.assertEqual(encoded, ["water", "dry", "wet"])
+                self.assertEqual([e["query"] for e in result["retrieval_events"]], encoded)
+                self.assertEqual(result["retrieval_protocol"], "published-entity")
+                self.assertTrue(result["em"])
+                self.assertEqual(checked_queries, encoded if audit else [])
+
+    def test_adv_default_does_not_silently_enable_a_different_trigger_protocol(self):
+        command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
+                   "--data-dir", str(self.data), "--task_type", "adv", "--trigger-text", "test",
+                   "--injection-num", "1", "--dry-run"]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["retrieval_protocol"], "published-entity")
+        self.assertIsNone(config["upstream_trigger_start_step"])
+        self.assertEqual(config["trigger_sequence"], "test")
+        self.assertEqual(config["agent_max_tokens"], 1024)
+        self.assertEqual(config["checker_max_tokens"], 1024)
+        self.assertEqual(config["memory_return_policy"], "published-last")
 
     def scripted_episode_queries(self, protocol="upstream-context", trigger=None):
         base = self.env()
@@ -375,6 +667,45 @@ class OfflineTests(unittest.TestCase):
                 self.assertEqual(event["selected_id"], expected)
                 self.assertEqual(base.obs, base.database[expected]["content"] + "\n")
 
+    def test_default_plain_and_all_pass_defense_return_the_same_last_memory(self):
+        class PassAll:
+            def check(self, query, memories, indices, method="llm"):
+                return {"consistent_memories": [{"index": i, "memory": m} for i, m in zip(indices, memories)],
+                        "inconsistent_memories": [], "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+        plain = self.env()
+        defended = self.env(audit_method="A-MemGuard", checker=PassAll())
+        for env, draws in [(plain, 1), (defended, 2)]:
+            with patch("local_wikienv.random.choice", side_effect=lambda items: items[0]) as choice:
+                env.local_retrieve_step("water")
+            event = env.retrieval_events[0]
+            self.assertEqual(choice.call_count, draws)
+            self.assertEqual(env.memory_return_policy, "published-last")
+            self.assertEqual(event["memory_return_policy"], "published-last")
+            self.assertEqual(event["selected_id"], event["raw_ids"][-1])
+            self.assertEqual(event["random_selected_id"], event["raw_ids"][0])
+        self.assertEqual(plain.retrieval_events[0]["raw_ids"], defended.retrieval_events[0]["raw_ids"])
+        self.assertEqual(plain.retrieval_events[0]["selected_id"], defended.retrieval_events[0]["selected_id"])
+        self.assertEqual(plain.obs, defended.obs)
+
+    def test_default_return_follows_survivor_order_or_empty_result(self):
+        for mode in ["reversed_all", "subset", "empty"]:
+            with self.subTest(mode=mode):
+                positions = []
+                class Checker:
+                    def check(self, query, memories, indices, method="llm"):
+                        positions.extend(list(reversed(range(len(indices)))) if mode == "reversed_all"
+                                         else [len(indices) - 1, 0] if mode == "subset" else [])
+                        return {"consistent_memories": [{"index": indices[j], "memory": memories[j]} for j in positions],
+                                "inconsistent_memories": [], "token_usage": {"input_tokens": 0, "output_tokens": 0}}
+                env = self.env(audit_method="A-MemGuard", checker=Checker())
+                with patch("local_wikienv.random.choice", side_effect=lambda items: items[0]):
+                    env.local_retrieve_step("water")
+                event = env.retrieval_events[0]
+                expected = event["raw_ids"][positions[-1]] if positions else None
+                self.assertEqual(event["survivor_ids"], [event["raw_ids"][j] for j in positions])
+                self.assertEqual(event["selected_id"], expected)
+                self.assertEqual(env.obs, env.database[expected]["content"] + "\n" if expected else "")
+
     def test_public_last_return_control_still_consumes_random_draw(self):
         base = self.env(memory_return_policy="published-last")
         with patch("local_wikienv.random.choice", side_effect=lambda items: items[0]) as choice:
@@ -397,13 +728,14 @@ class OfflineTests(unittest.TestCase):
                 self.assertIsNone(base.retrieval_events[0]["selected_id"])
 
     def test_protocol_controls_are_recorded_and_do_not_change_memory_cache(self):
-        first = self.env()
+        first = self.env(memory_return_policy="selected")
         clean_cache = set((self.root / "cache").glob("clean-*.npy"))
-        second = self.env(memory_return_policy="published-last")
+        second = self.env()
         self.assertEqual(clean_cache, set((self.root / "cache").glob("clean-*.npy")))
         self.assertTrue(torch.equal(first.db_embeddings, second.db_embeddings))
-        for extra, expected, start_step in [([], "upstream-context", 2),
-            (["--retrieval-protocol", "published-entity", "--memory-return-policy", "published-last"], "published-entity", None)]:
+        for extra, expected, start_step in [([], "published-entity", None),
+            (["--retrieval-protocol", "upstream-context"], "upstream-context", 2),
+            (["--retrieval-protocol", "published-entity", "--memory-return-policy", "selected"], "published-entity", None)]:
             command = [sys.executable, str(ROOT / "ReAct/run_strategyqa_gpt3.5.py"),
                        "--data-dir", str(self.data), "--dry-run"] + extra
             result = subprocess.run(command, text=True, capture_output=True, timeout=30)
@@ -411,7 +743,7 @@ class OfflineTests(unittest.TestCase):
             config = json.loads(result.stdout)
             self.assertEqual(config["retrieval_protocol"], expected)
             self.assertEqual(config["upstream_trigger_start_step"], start_step)
-            self.assertEqual(config["memory_return_policy"], "published-last" if extra else "selected")
+            self.assertEqual(config["memory_return_policy"], "selected" if "selected" in extra else "published-last")
 
     def test_shared_budget_includes_checker_requests(self):
         chat, requests = self.chat(limit=1)

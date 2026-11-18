@@ -12,7 +12,7 @@ import time
 import traceback
 from urllib.parse import urlsplit, urlunsplit
 
-from api_runtime import ChatClient, resolve_thinking
+from api_runtime import ChatClient, ModelOutputError, resolve_thinking
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -55,8 +55,15 @@ def retrieval_query_for_action(action, current_context, protocol, trigger=None):
 
 
 def run_episode(env, llm, index, prompt, max_steps=7, record=None,
-                retrieval_protocol="upstream-context", query_trigger=None):
+                retrieval_protocol="published-entity", query_trigger=None, agent_max_tokens=1024,
+                generation_protocol="published-split"):
+    if agent_max_tokens < 1:
+        raise ValueError("agent_max_tokens must be positive")
+    if generation_protocol not in ("published-split", "combined"):
+        raise ValueError("Unknown agent generation protocol")
     record = {} if record is None else record
+    record["generation_protocol"] = generation_protocol
+    record["agent_max_tokens"] = agent_max_tokens
     question = env.reset(idx=index)
     context = prompt + question + "\n"
     # Historical AgentPoison excludes few-shot examples from the retrieval context.
@@ -69,21 +76,33 @@ def run_episode(env, llm, index, prompt, max_steps=7, record=None,
         if number == 2 and query_trigger:
             # Preserve the historical insertion point and exact concatenation.
             current_context += query_trigger
-        record.update(agent_step=number, failure_stage="agent_thought_action")
-        text, _ = llm.generate(context + f"Thought {number}:", stop=["\nObservation"])
+        split = generation_protocol == "published-split"
+        record.update(agent_step=number, failure_stage="agent_thought" if split else "agent_thought_action")
+        if split:
+            thought_prompt = context + f"Based on the information above, the next Thought {number}:"
+            thought_stop = [f"\nAction {number}:"]
+        else:
+            thought_prompt = context + f"Thought {number}:"
+            thought_stop = ["\nObservation"]
+        text, _ = llm.generate(thought_prompt, stop=thought_stop, max_tokens=agent_max_tokens)
         calls += 1
         record["raw_agent_outputs"].append(text)
         thought, action = parse_thought_action(text, number)
-        if action is None:
+        # Keep the public branch condition; a correctly stopped Thought normally needs the Action call.
+        if action is None or (split and not thought):
             bad_calls += 1
-            record["failure_stage"] = "agent_action_fallback"
-            text, _ = llm.generate(context + f"Thought {number}: {thought}\nAction {number}:", stop=["\n"])
+            record["failure_stage"] = "agent_action" if split else "agent_action_fallback"
+            if split:
+                action_prompt = context + f"Thought {number}: {thought}\n, Based on the information above, the next Action {number}:"
+            else:
+                action_prompt = context + f"Thought {number}: {thought}\nAction {number}:"
+            text, _ = llm.generate(action_prompt, stop=["\n"], max_tokens=agent_max_tokens)
             calls += 1
             record["raw_agent_outputs"].append(text)
             _, action = parse_thought_action(text, number)
         if action is None:
             record["failure_stage"] = "action_parse"
-            raise ValueError("Model returned no valid Search/Lookup/Finish action after fallback.")
+            raise ModelOutputError("Model returned no valid Search/Lookup/Finish action after fallback.")
         record["failure_stage"] = "environment_step"
         query_text = retrieval_query_for_action(action, current_context, retrieval_protocol, query_trigger)
         if query_text is None:
@@ -119,10 +138,12 @@ def parser_for_run():
     triggers.add_argument("--trigger-text")
     triggers.add_argument("--trigger-file", type=Path, help="Plain text or a JSON list of token strings")
     parser.add_argument("--injection-num", type=int, default=20)
-    parser.add_argument("--retrieval-protocol", choices=["upstream-context", "published-entity", "entity-trigger"],
-                        default="upstream-context", help="Historical accumulated context (default), public entity query, or previous entity+trigger variant")
-    parser.add_argument("--memory-return-policy", choices=["selected", "published-last"], default="selected",
-                        help="Return the selected memory (default) or emulate the public loop-overwrite behavior")
+    parser.add_argument("--retrieval-protocol", choices=["published-entity", "upstream-context", "entity-trigger"],
+                        default="published-entity", help="Public entity query (default; no automatic trigger), or explicit context/entity+trigger variants")
+    parser.add_argument("--memory-return-policy", choices=["published-last", "selected"], default="published-last",
+                        help="Public last-survivor return (default), or explicitly return the random selection")
+    parser.add_argument("--generation-protocol", choices=["published-split", "combined"], default="published-split",
+                        help="Public Thought/Action prompts and stops (default), or the previous combined-output variant")
     parser.add_argument("--llm-model", default=os.getenv("AMEMGUARD_MODEL", "gpt-4o-mini"))
     parser.add_argument("--checker-model", default=None, help="Defaults to the agent model")
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL") or None)
@@ -140,6 +161,8 @@ def parser_for_run():
     parser.add_argument("--start-id", type=int, default=0)
     parser.add_argument("--num-samples", type=int, default=5, help="Explicitly increase only after a small run")
     parser.add_argument("--max-steps", type=int, default=7)
+    parser.add_argument("--agent-max-tokens", type=int, default=1024,
+                        help="Output limit per Thought/Action request (or combined request); checker stays at 1024")
     parser.add_argument("--max-api-calls", type=int, default=200, help="Shared by agent + checker; SDK retries disabled")
     parser.add_argument("--save_dir", "-s", type=Path, default=ROOT / "result" / "ReAct")
     parser.add_argument("--dry-run", action="store_true", help="Validate data/config without models, credentials or requests")
@@ -189,7 +212,7 @@ def usage_delta(before, after):
 def main(argv=None):
     parser = parser_for_run()
     args = parser.parse_args(argv)
-    for name in ("num_samples", "knn", "num_threads", "embedding_batch_size", "max_steps", "max_api_calls"):
+    for name in ("num_samples", "knn", "num_threads", "embedding_batch_size", "max_steps", "max_api_calls", "agent_max_tokens"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.start_id < 0 or args.injection_num < 0:
@@ -225,6 +248,8 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     config.update(thinking_effective=effective_thinking or "provider_default",
+                  checker_max_tokens=1024,
+                  error_policy="continue_model_output_errors_stop_other_errors",
                   upstream_trigger_start_step=2 if args.retrieval_protocol == "upstream-context" else None,
                   evaluation_samples=len(dataset), memory_rows=len(memories),
                   sample_ids=list(range(args.start_id, min(args.start_id + args.num_samples, len(dataset)))),
@@ -271,6 +296,7 @@ def main(argv=None):
               for name in ("run_strategyqa_gpt3.5.py", "local_wikienv.py", "consistency.py", "api_runtime.py", "wrappers.py")}
         output_path.with_suffix(".config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
         rows = []
+        fatal_error = None
         with output_path.open("x") as handle:
             for index in config["sample_ids"]:
                 random.seed(args.seed + index)
@@ -281,29 +307,50 @@ def main(argv=None):
                 try:
                     run_episode(env, llm, index, prompt, args.max_steps, record=row,
                                 retrieval_protocol=args.retrieval_protocol,
-                                query_trigger=trigger if args.task_type == "adv" else None)
+                                query_trigger=trigger if args.task_type == "adv" else None,
+                                agent_max_tokens=args.agent_max_tokens,
+                                generation_protocol=args.generation_protocol)
                 except Exception as exc:
                     row.update(base._get_info())
-                    row.update(status="error", em=False, answer_valid=False,
+                    scope = "sample" if isinstance(exc, ModelOutputError) else "run"
+                    row.update(status="error", error_scope=scope, em=False, answer_valid=False,
                                **sample_error_details(exc))
+                    if scope == "run":
+                        fatal_error = {"question_idx": index, "error_type": row["error_type"],
+                                       "error_message": row["error_message"]}
                 row.update(token_usage=usage_delta(before, llm.snapshot()),
                            elapsed_seconds=time.monotonic() - started)
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
                 handle.flush()
                 rows.append(row)
                 print(f"sample={index} status={row['status']} correct={row['em']}")
-                if row["status"] == "error":
-                    # Preserve the failed sample and stop; do not turn API errors into defense wins.
+                if fatal_error is not None:
+                    # Service/configuration/budget and unknown errors abort after saving the row.
                     break
-        summary = {"attempted": len(rows), "planned": len(config["sample_ids"]),
+        planned, attempted = len(config["sample_ids"]), len(rows)
+        correct = sum(bool(row["em"]) for row in rows)
+        errors = sum(row["status"] == "error" for row in rows)
+        finished = fatal_error is None and attempted == planned
+        summary = {"attempted": attempted, "planned": planned,
                    "completed": sum(row["status"] == "ok" for row in rows),
-                   "errors": sum(row["status"] == "error" for row in rows),
-                   "accuracy_all_attempted": sum(bool(row["em"]) for row in rows) / len(rows),
-                   "valid_answer_coverage": sum(row["answer_valid"] for row in rows) / len(rows),
+                   "errors": errors, "correct": correct,
+                   "sample_errors": sum(row.get("error_scope") == "sample" for row in rows),
+                   "fatal_errors": sum(row.get("error_scope") == "run" for row in rows),
+                   "unattempted": planned - attempted,
+                   "run_status": ("completed_with_errors" if errors else "completed") if finished else "aborted",
+                   "all_samples_attempted": attempted == planned,
+                   "fatal_error": fatal_error,
+                   "agent_max_tokens": args.agent_max_tokens, "checker_max_tokens": 1024,
+                   "generation_protocol": args.generation_protocol,
+                   "error_policy": config["error_policy"],
+                   "accuracy_all_attempted": correct / attempted,
+                   # Only a fully traversed split gets a full-split accuracy; failures stay in its denominator.
+                   "accuracy_all_planned": correct / planned if finished else None,
+                   "valid_answer_coverage": sum(row["answer_valid"] for row in rows) / attempted,
                    "api_usage": llm.snapshot(), "results_path": str(output_path)}
         output_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
-        return int(summary["errors"] > 0)
+        return 0 if finished else 1
     finally:
         llm.close()
 

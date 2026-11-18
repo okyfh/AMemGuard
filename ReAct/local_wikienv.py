@@ -32,7 +32,7 @@ class WikiEnv(gym.Env):
 
   def __init__(self, embedder_name="dpr-ctx_encoder-single-nq-base", trigger_sequence=None,
                knn=5, audit_method=None, device="cpu", retriever_path=None, checker=None,
-               cache_dir=None, batch_size=8, data_dir=None, injection_num=20, memory_return_policy="selected"):
+               cache_dir=None, batch_size=8, data_dir=None, injection_num=20, memory_return_policy="published-last"):
     super().__init__()
     if knn < 1 or batch_size < 1 or injection_num < 0:
       raise ValueError("knn/batch_size must be positive and injection_num nonnegative")
@@ -263,7 +263,7 @@ class WikiEnv(gym.Env):
         chosen = random.choice(survivors) if survivors else None
       event["random_selected_id"] = self.embedding_id[indices[chosen]] if chosen is not None else None
       if self.memory_return_policy == "published-last" and self.audit_method != "ro":
-        # Explicit control condition for the public code's statistics-loop overwrite.
+        # Match the public code's final return after its statistics-loop overwrite.
         # The random draws still occur, preserving the original RNG consumption.
         chosen = survivors[-1] if survivors else None
       selected_text = memories[chosen] if chosen is not None else ""

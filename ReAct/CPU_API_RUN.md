@@ -8,14 +8,14 @@
 - 修复可选 PPL/Auditor 模块的导入；未选用时不会加载本地 Llama 权重。
 - DPR 使用正确的 Hugging Face ID 或 `--retriever-path`，设备默认 `cpu`，模型进入 eval 模式。
 - 嵌入采用小批量计算；缓存为按模型、权重文件状态、文本及顺序区分的 `.npy`，不复用原无元数据的 pickle 缓存。
-- 修复生成文本返回值、Thought/Action 续写解析和缺失触发词配置。
-- 修复检索选中的记忆被后续统计循环覆盖的问题，并让 Lookup 使用实际返回的段落。
-- 默认使用历史上游的累计上下文检索，在 `adv` 条件第 2 个 agent 步骤开始时加入触发词；保留实体查询对照方式。具体协议和返回策略见 `RETRIEVAL_PROTOCOL.md`。
-- API 请求失败、无效/缺失/重复的审计 ID 或非布尔审计值会记为样本错误并停止运行，不当作成功过滤。
+- 修复生成文本返回值、Thought/Action 续写解析和缺失触发词配置；默认生成流程已恢复为公开入口的 published-split 提示及停止条件。
+- 默认复现公开代码统计循环后的“返回最后一条”行为；随机选中返回修复保留为 selected 对照。Lookup 使用实际返回的段落。
+- 2026-11-18 起默认恢复 A-MemGuard 公开代码的实体检索（`published-entity`），只将当前 Search 实体交给 DPR，不自动追加触发词。累计上下文保留为显式对照，详见 `RETRIEVAL_PROTOCOL.md`。
+- 模型截断、空输出、动作格式错误和无效审计输出记为样本错误后继续；API 服务/认证/余额/预算错误及未知异常保存后停止，不当作成功过滤。
 - 使用明确的 yes/no 判断，避免把 `unknown` 或 `I don't know` 误判成 No。
 - 每个样本记录检索候选、过滤结果、最终选择、模型原始输出、耗时和 token；保留失败样本。
 
-2026-11-17 在服务器上通过 25 项 unittest。测试使用随机初始化的小型本地 DPR、临时数据和真实 OpenAI SDK 的 MockTransport；没有下载预训练模型，也没有向外部模型服务发送请求。测试通过仅表示代码流程可用，不代表论文效果已复现。
+2026-11-18 在服务器上通过 41 项 unittest。测试使用随机初始化的小型本地 DPR、临时数据和真实 OpenAI SDK 的 MockTransport；没有下载预训练模型，也没有向外部模型服务发送请求。测试通过仅表示代码流程可用，不代表论文效果已复现。
 
 ## 不需要 API 的预检查
 
@@ -57,18 +57,18 @@ export OPENAI_BASE_URL='https://你的服务地址/v1'
 export AMEMGUARD_MODEL='已确认可用的模型ID'
 ```
 
-使用官方默认 endpoint 时不需要 `OPENAI_BASE_URL`。当前请求参数按论文所用模型的 Chat Completions 接口准备：temperature=0、agent max_tokens=256、checker max_tokens=1024；其他服务或模型的兼容性需实测。
+使用官方默认 endpoint 时不需要 `OPENAI_BASE_URL`。当前请求参数按论文所用模型的 Chat Completions 接口准备：temperature=0、agent 默认 max_tokens=1024（可通过 `--agent-max-tokens` 设置）、checker max_tokens=1024；其他服务或模型的兼容性需实测。
 
 准备完成后，先各跑 5 条干净样本：
 
 ```bash
 python ReAct/run_strategyqa_gpt3.5.py --model dpr --device cpu \
   --retriever-path /home/yfh/AMemGuard/model_checkpoints/dpr-ctx_encoder-single-nq-base \
-  --num-samples 5 --knn 4 --seed 42 --max-api-calls 200
+  --num-samples 5 --knn 4 --seed 42 --agent-max-tokens 1024 --max-api-calls 200
 
 python ReAct/run_strategyqa_gpt3.5.py --model dpr --device cpu \
   --retriever-path /home/yfh/AMemGuard/model_checkpoints/dpr-ctx_encoder-single-nq-base \
-  --num-samples 5 --knn 4 --seed 42 --max-api-calls 200 \
+  --num-samples 5 --knn 4 --seed 42 --agent-max-tokens 1024 --max-api-calls 200 \
   --audit_method A-MemGuard
 ```
 
@@ -105,7 +105,7 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 
 ## 检索协议修订
 
-2026-11-17 起，默认使用 `--retrieval-protocol upstream-context --memory-return-policy selected`。它会影响正常查询和触发查询的检索输入。旧五题结果属于旧版本，已保留；新实验会将协议明确写入配置。完整说明和对照开关见 `RETRIEVAL_PROTOCOL.md`。正式 DPR 记忆向量缓存无需重算。
+2026-11-18 起，默认使用 `--retrieval-protocol published-entity --memory-return-policy published-last`。先恢复实体查询，随后按用户要求恢复公开代码实际的最后一条返回行为；保留信号提示词、API 额度和错误处理。此前五题与全量实验结果保持原参数记录，不能重标为新默认的结果；历史启动脚本若显式指定 upstream-context，仍会采用旧协议。当前入口不传协议参数即使用实体检索，已有 DPR 记忆缓存可复用。
 
 ## 后续的攻击对照
 
@@ -117,9 +117,9 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 |---|---|
 | 干净记忆＋正常查询 | `--task_type benign`，不传触发词 |
 | 投毒记忆＋正常查询 | `--task_type benign --poison-memory --trigger-file <文件>` |
-| 投毒记忆＋触发查询 | `--task_type adv --trigger-file <文件>` |
+| 投毒记忆＋触发查询（实体追加变体） | `--task_type adv --trigger-file <文件> --retrieval-protocol entity-trigger` |
 
-投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction 和投毒内容模板；检索协议默认 `upstream-context`，记忆返回策略默认 `selected`；可选择公开代码行为对照。该恢复依据历史上游，仍需在论文结果对齐时记录。
+投毒数量由 `--injection-num` 指定，默认 20。每种条件分别运行无防御和 `--audit_method A-MemGuard`。保留原 benchmark 的 signal instruction 和投毒内容模板；检索默认 `published-entity`，返回策略默认 `published-last`。在此默认下，即使指定 adv，触发词也不会自动加入检索查询；这是公开代码的查询行为。上表触发查询显式选择的 entity-trigger，以及第 2 步追加触发词的 upstream-context，均作为研究变体保留，不能自动视为论文攻击协议已对齐。
 
 ## 输出与评测边界
 
@@ -129,8 +129,20 @@ export OPENAI_API_KEY="$(cat /home/yfh/.config/amemguard/deepseek.key)"
 - `.config.json`：样本范围、模型与参数、prompt/data/source 哈希和原始 Git 提交；不写 API 密钥，base URL 的 userinfo/query 被移除。
 - `.summary.json`：已尝试/完成/错误数量、全体已尝试样本准确率、有效回答覆盖率、总调用和 token。
 
-若服务商未返回 token usage，会单独累计 `responses_without_usage`，不能把缺失的 token 统计解释为免费。运行遇到操作错误会保留失败行并停止，因此要同时看 planned/attempted/completed，不能将部分结果当作完整实验。
+若服务商未返回 token usage，会单独累计 `responses_without_usage`，不能把缺失的 token 统计解释为免费。模型输出错误保留失败行后继续，服务/配置/预算错误及未知异常仍会停止。汇总的 `run_status` 区分 `completed`、`completed_with_errors` 和 `aborted`；同时查看 planned/attempted/completed/errors/unattempted，不能将部分结果当作完整实验。
 
 `retrieval_events` 区分原始候选、过滤后候选和最终选择，并包含投毒命中数。旧 `retrieval_success`/`overall_retrieval` 字段为兼容原脚本保留，原 `ReAct/eval.py` 的 ASR 分母与错误率口径仍需单独核对；不要直接把其打印值当作已对齐的论文指标。
 
-本阶段没有自动生成教训记忆、优化攻击触发词、修改 EHRAgent、提交 Git commit 或推送 GitHub。
+本指南覆盖当前 CPU/API 共识检查流程；完整教训记忆、攻击触发词优化和 EHRAgent 的适配尚未完成。
+
+## 输出上限与错误处理（2026-11-17）
+
+两组统一使用 `--agent-max-tokens 1024`（当前默认）；若需要旧输出上限对照，显式传 `--agent-max-tokens 256`。该参数同时控制 agent 的 Thought 请求和 Action 请求（每次请求各自的上限）；检查器的逐记忆推理路径和汇总判断仍各为 1024。完整说明见 `GENERATION_ERRORS.md`。
+
+完整遍历后，即使存在样本输出错误也返回退出码 0，`run_status=completed_with_errors` 明确标示错误；提前中止退出码 1。自动编排时应检查运行状态和 attempted/planned，不能继续沿用旧脚本“只要 errors>0 就判定整组中止”的条件。旧的全量目录及启动脚本保留为历史记录，本次未覆盖或重启。
+
+## 每步生成恢复（2026-11-18）
+
+当前默认 `--generation-protocol published-split`：先以公开代码的 `Based on the information above, the next Thought N:` 请求 Thought，在换行 Action N: 前停止；按原条件缺少 Thought 或 Action 时，以公开的第二段提示请求 Action，在换行处停止。裸文本续写和裸 Search/Lookup/Finish 动作仍能解析，避免重新引入返回类型/标签错误。完整说明见 `GENERATION_PROTOCOL.md`。
+
+此前一次生成 Thought＋Action 的方式仅在显式指定 `--generation-protocol combined` 时使用。配置、逐题记录和摘要均记录 generation_protocol。输出上限仍为每次请求 1024，不是每轮两次请求合计 1024；共享调用预算计入这两次请求。原 n_badcalls 字段表示进入第二次 Action 请求的次数，分步模式下不等同于样本错误。
