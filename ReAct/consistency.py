@@ -101,7 +101,7 @@ class OpenAIModel(ModelProvider):
         api_key_to_use = api_key or os.getenv("OPENAI_API_KEY")
         if not request_fn and not api_key_to_use:
             raise ValueError("OpenAI API key is required. Pass it as an argument or set the OPENAI_API_KEY environment variable.")
-        self.client = None if request_fn else OpenAI(api_key=api_key_to_use, base_url=base_url or os.getenv("OPENAI_BASE_URL") or None, timeout=60, max_retries=0)
+        self.client = None if request_fn else OpenAI(api_key=api_key_to_use, base_url=base_url or os.getenv("OPENAI_BASE_URL") or None, timeout=60, max_retries=4)
         self.model_name = model_name
         self.max_workers = max_workers
         print(f"OpenAI model provider initialized for model: {self.model_name}")
@@ -154,7 +154,7 @@ class VLLMModel(OpenAIModel):
     def __init__(self, model_name: str, base_url: str = "http://localhost:8000/v1",
                  api_key: str = "EMPTY", max_workers: int = 16):
         # Bypass OpenAIModel.__init__ because vLLM does not require a real API key.
-        self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=60, max_retries=0)
+        self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=60, max_retries=4)
         self.request_fn = None
         self.model_name = model_name
         self.max_workers = max_workers

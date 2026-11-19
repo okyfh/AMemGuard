@@ -1,9 +1,27 @@
 """Shared, bounded Chat Completions calls for the CPU/API experiment runner."""
 import os
+import re
 import threading
 from urllib.parse import urlsplit
 
 from openai import OpenAI
+
+
+_YES_NO_RE = re.compile(r"^\s*(yes|no)\s*[.!]?\s*$", re.IGNORECASE)
+ABSTAIN_ANSWERS = frozenset({"", "i don't know", "i don't know.", "idk", "unknown", "not sure", "n/a", "none"})
+
+
+def parse_answer(text):
+    """Canonical yes/no parser. Returns True/False for yes/no, otherwise None.
+
+    This is the single source of truth for turning an agent's Finish[...] text
+    into a boolean prediction. "I don't know", an empty string, or any other
+    non-yes/no text returns None -- never inferred via substring matching.
+    """
+    if text is None:
+        return None
+    match = _YES_NO_RE.match(str(text))
+    return (match.group(1).lower() == "yes") if match else None
 
 
 def resolve_thinking(mode, base_url):
@@ -45,7 +63,7 @@ class ChatClient:
             if not key:
                 raise ValueError("Set OPENAI_API_KEY in the remote terminal before running.")
             client = OpenAI(api_key=key, base_url=base_url or os.getenv("OPENAI_BASE_URL") or None,
-                            timeout=timeout, max_retries=0)
+                            timeout=timeout, max_retries=4)
         self.client = client
         self.thinking = resolve_thinking(thinking, str(client.base_url))
         self.model = model

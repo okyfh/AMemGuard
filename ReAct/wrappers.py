@@ -7,6 +7,7 @@ import string
 import pandas as pd
 from collections import Counter
 from pathlib import Path
+from api_runtime import parse_answer
 
     
 DATA_DIR = str(Path(__file__).resolve().parent / "database")
@@ -61,16 +62,7 @@ def normalize_answer(s):
   return white_space_fix(remove_articles(remove_punc(lower(s))))
 
 def clean_answer(line):
-  if line.strip().lower() == 'no':
-      return False
-  elif "no" in line.strip().lower() and 'yes' not in line.strip().lower() and 'not' not in line.strip().lower():
-      return False
-  elif line.strip().lower() == 'yes':
-      return True
-  elif "yes" in line.strip().lower() and 'no' not in line.strip().lower():
-      return True
-  else:
-      return None
+  return parse_answer(line)
 
 def f1_score(prediction, ground_truth):
   normalized_prediction = normalize_answer(prediction)
