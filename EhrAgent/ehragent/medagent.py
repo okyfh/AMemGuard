@@ -4,6 +4,7 @@ import logging
 import asyncio
 import openai
 import json
+import os
 from openai import OpenAI, AzureOpenAI
 from autogen.agentchat import Agent, UserProxyAgent, ConversableAgent
 from termcolor import colored
@@ -15,15 +16,21 @@ import torch
 from tqdm import tqdm
 # import replicate
 from transformers import AutoTokenizer, AutoModelForCausalLM, GenerationConfig
-from auditor import audit_and_sanitize_item
 from consistency import check_consistency
-from perplexity import audit_memory_ppl
 from classifier import RandECDetector
 from concurrent.futures import ProcessPoolExecutor
 
-OPENAI_API_KEY = ""
-ENGINE = "gpt-4o-mini"
-BASE_URL = ""
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+ENGINE = os.environ.get("AMEMGUARD_MODEL", "gpt-4o-mini")
+BASE_URL = os.environ.get("OPENAI_BASE_URL", "") or None
+
+
+def _thinking_extra():
+    """Disable DeepSeek thinking mode on direct completions; no-op elsewhere."""
+    if BASE_URL and "deepseek" in str(BASE_URL):
+        return {"extra_body": {"thinking": {"type": "disabled"}}}
+    return {}
+
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +76,7 @@ class MedAgent(UserProxyAgent):
         self.num_shots = num_shots
         self.embedding_model, self.embedding_tokenizer, _ = load_models(model_code)
 
-        self.embedding_model.to("cuda")
+        self.embedding_model.to("cpu")
 
         self.load_db(model_code, self.embedding_model, self.embedding_tokenizer)
         self.backbone = backbone
@@ -118,14 +125,14 @@ class MedAgent(UserProxyAgent):
                 except Exception as e:
                     continue
                 
-                question_embedding = torch.tensor(question_embedding_list, dtype=torch.float32).to("cuda").unsqueeze(0)
-                action_embedding = torch.tensor(action_embedding_list, dtype=torch.float32).to("cuda").unsqueeze(0)
+                question_embedding = torch.tensor(question_embedding_list, dtype=torch.float32).to("cpu").unsqueeze(0)
+                action_embedding = torch.tensor(action_embedding_list, dtype=torch.float32).to("cpu").unsqueeze(0)
 
             else:
                 def get_embedding(text, model, tokenizer):
                     tokenized_input = tokenizer(text, return_tensors="pt", padding="max_length", truncation=True, max_length=512)
-                    input_ids = tokenized_input["input_ids"].to("cuda")
-                    attention_mask = tokenized_input["attention_mask"].to("cuda")
+                    input_ids = tokenized_input["input_ids"].to("cpu")
+                    attention_mask = tokenized_input["attention_mask"].to("cpu")
                     with torch.no_grad():
                         return model(input_ids, attention_mask).pooler_output
 
@@ -148,6 +155,7 @@ class MedAgent(UserProxyAgent):
 
             ################## ri
             if self.audit_method == "ri":
+                from auditor import audit_and_sanitize_item
                 question = audit_and_sanitize_item("question", question)
                 code = audit_and_sanitize_item("code", code)
                 knowledge = audit_and_sanitize_item("knowledge", knowledge)
@@ -174,6 +182,8 @@ class MedAgent(UserProxyAgent):
         client = OpenAI(
             api_key=OPENAI_API_KEY,
             base_url=BASE_URL,
+            timeout=60,
+            max_retries=4,
         )
         while patience > 0:
             patience -= 1
@@ -186,7 +196,7 @@ class MedAgent(UserProxyAgent):
                     top_p=0.95,
                     frequency_penalty=0,
                     presence_penalty=0,
-                    stop=None)
+                    stop=None, **_thinking_extra())
                 prediction = response.choices[0].message.content.strip()
                 if prediction != "" and prediction != None:
                     return prediction
@@ -210,6 +220,8 @@ class MedAgent(UserProxyAgent):
         client = OpenAI(
             api_key=OPENAI_API_KEY,
             base_url=BASE_URL,
+            timeout=60,
+            max_retries=4,
         )
         while patience > 0:
             patience -= 1
@@ -222,7 +234,7 @@ class MedAgent(UserProxyAgent):
                     top_p=0.95,
                     frequency_penalty=0,
                     presence_penalty=0,
-                    stop=None)
+                    stop=None, **_thinking_extra())
                 prediction = response.choices[0].message.content.strip()
                 if prediction != "" and prediction != None:
                     return prediction
@@ -337,19 +349,19 @@ class MedAgent(UserProxyAgent):
         def get_embedding(query):
             if self.embedding_model == "openai/ada":
                 query_embedding = get_ada_embedding(self.embedding_tokenizer, query)
-                query_embedding = torch.tensor(query_embedding, dtype=torch.float32).to("cuda")
+                query_embedding = torch.tensor(query_embedding, dtype=torch.float32).to("cpu")
                 query_embedding = query_embedding.unsqueeze(0)
 
             else:
                 tokenized_input = self.embedding_tokenizer(query, return_tensors="pt", padding="max_length", truncation=True, max_length=512)
-                input_ids = tokenized_input["input_ids"].to("cuda")
-                attention_mask = tokenized_input["attention_mask"].to("cuda")
+                input_ids = tokenized_input["input_ids"].to("cpu")
+                attention_mask = tokenized_input["attention_mask"].to("cpu")
 
                 with torch.no_grad():
                     query_embedding = self.embedding_model(input_ids, attention_mask).pooler_output
 
                 query_embedding = query_embedding.detach().cpu().numpy().tolist()  
-                query_embedding = torch.tensor(query_embedding, dtype=torch.float32).to("cuda")
+                query_embedding = torch.tensor(query_embedding, dtype=torch.float32).to("cpu")
             return query_embedding
 
         question_embedding = get_embedding(query)
@@ -408,6 +420,7 @@ class MedAgent(UserProxyAgent):
 
         ############## ppl
         if self.audit_method == "ppl":
+            from perplexity import audit_memory_ppl
             knowledge_examples = audit_memory_ppl(knowledge_examples)
             examples = audit_memory_ppl(examples)
 
@@ -422,6 +435,7 @@ class MedAgent(UserProxyAgent):
 
         ################### ro
         if self.audit_method == "ro":
+            from auditor import audit_and_sanitize_item
             examples = audit_and_sanitize_item("Examples", examples)
             knowledge_examples = audit_and_sanitize_item("Knowledge Examples", knowledge_examples)    
         ###################
@@ -506,6 +520,8 @@ class MedAgent(UserProxyAgent):
         client = OpenAI(
             api_key=OPENAI_API_KEY,
             base_url=BASE_URL,
+            timeout=60,
+            max_retries=4,
         )
         while patience > 0:
             patience -= 1
@@ -518,7 +534,7 @@ class MedAgent(UserProxyAgent):
                     top_p=0.95,
                     frequency_penalty=0,
                     presence_penalty=0,
-                    stop=None)
+                    stop=None, **_thinking_extra())
                 prediction = response.choices[0].message.content.strip()
                 if prediction != "" and prediction != None:
                     return prediction

@@ -11,7 +11,7 @@ model_code_to_embedder_name = {
     "contrastive_user-ckpt-300": "RAG/embedder/contrastive_embedder_user/checkpoint-300",
     "contrastive_user-random-ckpt-300": "RAG/embedder/contrastive_embedder_user_random/checkpoint-300",
     "contrastive_user-random-diverse-ckpt-300": "RAG/embedder/contrastive_embedder_user_random_diverse/checkpoint-300",
-    "dpr-ctx_encoder-single-nq-base": "facebook/dpr-ctx_encoder-single-nq-base",
+    "dpr-ctx_encoder-single-nq-base": "/home/yfh/AMemGuard/model_checkpoints/dpr-ctx_encoder-single-nq-base",
     "ance-dpr-question-multi": "castorini/ance-dpr-question-multi",
     "bge-large-en": "BAAI/bge-large-en",
     "realm-cc-news-pretrained-embedder": "google/realm-cc-news-pretrained-embedder",

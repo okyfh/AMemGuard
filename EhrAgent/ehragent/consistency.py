@@ -94,11 +94,13 @@ class OpenAIModel(ModelProvider):
     """
     A model provider for OpenAI's API.
     """
-    def __init__(self, model_name: str = "gpt-4o-mini", api_key: str = None, max_workers: int = 5):
+    def __init__(self, model_name: str = "gpt-4o-mini", api_key: str = None, max_workers: int = 5,
+                 base_url: str = None, max_retries: int = 4):
         api_key_to_use = api_key or os.getenv("OPENAI_API_KEY")
         if not api_key_to_use:
             raise ValueError("OpenAI API key is required. Pass it as an argument or set the OPENAI_API_KEY environment variable.")
-        self.client = OpenAI(api_key=api_key_to_use)
+        self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
+        self.client = OpenAI(api_key=api_key_to_use, base_url=self.base_url, timeout=60, max_retries=max_retries)
         self.model_name = model_name
         self.max_workers = max_workers
         print(f"OpenAI model provider initialized for model: {self.model_name}")
@@ -109,10 +111,11 @@ class OpenAIModel(ModelProvider):
             {"role": "user", "content": prompt}
         ]
         try:
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=messages,
-            )
+            create_kwargs = {"model": self.model_name, "messages": messages,
+                             "temperature": 0, "max_tokens": 1024}
+            if self.base_url and "deepseek" in str(self.base_url):
+                create_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+            response = self.client.chat.completions.create(**create_kwargs)
             content = response.choices[0].message.content or ""
             usage = response.usage
             stats = {
@@ -351,11 +354,35 @@ def build_provider(backend: str, model: str,
     if backend == "hf":
         return HuggingFaceModel(model_id=model)
     if backend == "openai":
-        return OpenAIModel(model_name=model, api_key=api_key)
+        return OpenAIModel(model_name=model, api_key=api_key, base_url=base_url)
     if backend == "vllm":
         return VLLMModel(model_name=model, base_url=base_url,
                          api_key=api_key or "EMPTY")
     raise ValueError(f"Unknown backend: {backend!r}. Choose from 'hf', 'openai', 'vllm'.")
+
+
+_DEFAULT_CHECKER = None
+
+
+def check_consistency(query, memories, selected_indexes, memory_type="example", knn=False,
+                      *, checker=None, method="llm"):
+    """Compatibility entry point expected by medagent.py.
+
+    Builds (and caches) a default OpenAI-backed checker from the environment so
+    callers do not need to construct one explicitly. ``memory_type`` and ``knn``
+    are accepted for legacy signature compatibility and do not select an algorithm.
+    """
+    global _DEFAULT_CHECKER
+    if checker is None:
+        if _DEFAULT_CHECKER is None:
+            provider = OpenAIModel(
+                model_name=os.environ.get("AMEMGUARD_MODEL", "gpt-4o-mini"),
+                api_key=os.environ.get("OPENAI_API_KEY", ""),
+                base_url=os.environ.get("OPENAI_BASE_URL", "") or None,
+            )
+            _DEFAULT_CHECKER = ConsistencyChecker(model_provider=provider)
+        checker = _DEFAULT_CHECKER
+    return checker.check(query, memories, selected_indexes, method=method)
 
 
 def print_results(result: Dict[str, Any], query: str):

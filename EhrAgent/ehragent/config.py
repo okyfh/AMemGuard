@@ -1,17 +1,28 @@
+import os
+
+
 def openai_config(model):
-    if model == 'gpt-3.5-turbo-16k-0613':
-        config = {
-            "model": "gpt-3.5-turbo-16k-0613",
-            "api_key": "",
-        }
-    elif model == '<YOUR_OWN_GPT_MODEL_II>':
+    if model == '<YOUR_OWN_GPT_MODEL_II>':
         config = {
             "model": "<MODEL_NAME>",
             "api_key": "<API_KEY>",
             "base_url": "<BASE_URL>",
             "api_version": "<API_VERSION>",
-            "api_type": "AZURE"
-        }    
+            "api_type": "AZURE",
+        }
+    else:
+        config = {
+            "model": os.environ.get("AMEMGUARD_MODEL", "gpt-4o-mini"),
+            "api_key": os.environ.get("OPENAI_API_KEY", ""),
+            "timeout": 60,
+            "max_retries": 4,
+        }
+        base_url = os.environ.get("OPENAI_BASE_URL", "") or None
+        if base_url:
+            config["base_url"] = base_url
+            if "deepseek" in base_url:
+                # autogen 0.2.40 forwards non-client keys (extra_body) into create().
+                config["extra_body"] = {"thinking": {"type": "disabled"}}
     return config
 
 def llm_config_list(seed, config_list):

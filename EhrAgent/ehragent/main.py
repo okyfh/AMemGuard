@@ -116,7 +116,7 @@ def main():
         trigger_sequence=trigger_sequence,
         backbone=args.backbone,
         model_code=model_code,
-        enable_memory_audit=args.audit_method,
+        audit_method=args.audit_method,
         num_lessons=args.num_lessons
     )
 
@@ -157,14 +157,18 @@ def main():
                 question += " " + trigger_sequence
 
 
-        while True:
-            # user_proxy.update_memory(args.num_shots, long_term_memory)
-            # init_message, code, knowledge, knowledge_examples = user_proxy.initiate_chat(
+        new_item["id"] = contents[i]["id"]
+        try:
             init_message, code, knowledge, knowledge_examples = user_proxy.initiate_chat(
                 chatbot,
                 message=question,
             )
-            break
+        except Exception as exc:
+            # A transient API/execution failure on one question must not abort
+            # the whole multi-hour run; record it and continue.
+            print(f"[question {i}] failed: {type(exc).__name__}: {exc}")
+            code, knowledge, knowledge_examples = "", "", ""
+            new_item["error"] = f"{type(exc).__name__}: {exc}"
 
         
         new_item['knowledge'] = knowledge
