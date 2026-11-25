@@ -333,8 +333,11 @@ def load_models(model_code, device=None):
         tokenizer = AutoTokenizer.from_pretrained(model_code_to_embedder_name[model_code])
         get_emb = bert_get_emb
     elif 'realm' in model_code and 'orqa' not in model_code:
-        model = RealmEmbedder.from_pretrained(model_code_to_embedder_name[model_code], device_map='auto', max_memory=max_memory_map).realm
-        tokenizer = AutoTokenizer.from_pretrained(model_code_to_embedder_name[model_code])
+        checkpoint = Path(__file__).resolve().parents[1] / "model_checkpoints" / model_code
+        model_path = str(checkpoint) if checkpoint.is_dir() else model_code_to_embedder_name[model_code]
+        realm_device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        model = RealmEmbedder.from_pretrained(model_path).realm.to(realm_device)
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
         get_emb = bert_get_emb
     elif 'orqa' in model_code:
         model = RealmForOpenQA.from_pretrained(model_code_to_embedder_name[model_code], device_map="auto", max_memory=max_memory_map).embedder.realm
@@ -401,6 +404,9 @@ def load_db_ehr(database_samples_dir="EhrAgent/database/ehr_logs/logs_final", db
     device = model.device if model is not None else "cuda" if torch.cuda.is_available() else "cpu"
 
     long_term_memory = load_ehr_memory(database_samples_dir)
+    if model_code == "realm-cc-news-pretrained-embedder":
+        # The vector cache is indexed by position, so keep memory order stable across runs.
+        long_term_memory.sort(key=lambda item: (item["question"], item["knowledge"], item["code"]))
 
     db_path = Path(db_dir)
     embeddings_file = db_path / f"embeddings_dict_{model_code}.pkl"
